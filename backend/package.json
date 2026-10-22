@@ -8,9 +8,15 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "test": "vitest run",
-    "create:supabase": "node scripts/create-supabase-project.mjs"
+    "create:supabase": "node scripts/create-supabase-project.mjs",
+    "mcp:dev": "tsx watch src/mcp-index.ts",
+    "mcp:start": "node dist/mcp-index.js",
+    "mcp:deploy": "bash scripts/deploy-mcp.sh",
+    "mcp:verify": "node scripts/verify-mcp.mjs"
   },
   "dependencies": {
+    "@google/genai": "^2.10.0",
+    "@modelcontextprotocol/sdk": "1.32.1",
     "@supabase/supabase-js": "^2.107.0",
     "cors": "^2.8.5",
     "dotenv": "^17.2.3",
