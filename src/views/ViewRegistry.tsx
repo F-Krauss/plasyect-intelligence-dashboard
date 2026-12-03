@@ -588,9 +588,9 @@ export const DashboardEjecutivoView: React.FC = () => {
   const activeDashboardBatches = dashboardWipBatches.filter(b => !isDeliveredBatch(b));
 
   // 2. KPI Ratios (8 indicators)
-  // - Pedidos activos: Status PENDIENTE or PROCESANDO
+  // - Pedidos abiertos según el mismo resumen del ERP que alimenta la tabla de riesgo.
   const kpiActiveOrdersCount = erpData
-    ? (erpData.active.orders ?? 0)
+    ? erpData.orderRisk.totalOpen
     : filteredOrders.filter(o => o.status === 'PROCESANDO' || o.status === 'PENDIENTE').length;
 
   // - Lotes activos: etapa Actual !== 'embarque'
