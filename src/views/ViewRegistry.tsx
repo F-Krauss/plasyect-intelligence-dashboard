@@ -1,9 +1,15 @@
+import { AreaProjection } from '../components/AreaProjection';
+import { productionArea } from '../utils/areaProduction';
+import { AccessManagement } from '../auth/AccessManagement';
+import { dateInPlantTz, todayPlantDate, monthStart, monthEnd } from '../utils/calendar';
+import { summarizeHourlyProduction } from '../utils/hourlyProduction';
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { ALL_PERMISSION_KEYS, PERMISSION_LABELS, ROLE_PERMISSION_DEFAULTS, useDashboard } from '../context/DashboardContext';
+import { useDashboard } from '../context/DashboardContext';
 import * as d3 from 'd3';
 import { 
   BarChart as RechartsBarChart, 
   Bar as RechartsBar, 
+  Cell as RechartsCell,
   XAxis as RechartsXAxis, 
   YAxis as RechartsYAxis, 
   CartesianGrid as RechartsCartesianGrid, 
@@ -12,14 +18,20 @@ import {
   LineChart as RechartsLineChart,
   Line as RechartsLine
 } from 'recharts';
+import { ColorNameTick, wrapColorName } from '../components/ColorNameTick';
+import { CompactFilterPanel } from '../components/CompactFilterPanel';
+import { ExecutiveProduction } from '../components/ExecutiveProduction';
 import { KPICard } from '../components/KPICard';
 import { ChartCard } from '../components/ChartCard';
 import { AlertPanel } from '../components/AlertPanel';
 import { StatusBadge } from '../components/StatusBadge';
+import { PaginatedTable } from '../components/TablePagination';
 import { DataTable } from '../components/DataTable';
+import { PaginatedStageCards, LOTE_PAGE_SIZE } from '../components/pipeline/PaginatedStageCards';
 import { PipelineColumn } from '../components/pipeline/PipelineColumn';
 import { OCRValidation } from '../components/ocr/OCRValidation';
 import { STAGES } from '../data/appConfig';
+import { loteDisplay, batchLoteDisplay } from '../utils/lote';
 import { backendEnabled, dashboardApi, type DailyProductionRow, type EjecutivoData, type ErpOperationalResponse, type ModelPerformanceRow, type MovimientoRow } from '../api/dashboardApi';
 import { AppUser, Batch, PermissionKey, ProductionAreaId, Role, StageId } from '../types';
 import { 
@@ -46,19 +58,24 @@ import {
   Clock,
   Send,
   Upload,
-  Repeat,
   Filter,
   RotateCcw,
   ChevronLeft,
   ChevronRight,
   ChevronDown,
   ChevronUp,
+  X,
   Edit,
   Eye,
   Search,
   AlertCircle,
   Building
 } from 'lucide-react';
+
+const filterSummary = (values: string[], fallback: string): string => {
+  const count = values.filter(Boolean).length;
+  return count ? `${count} filtro${count === 1 ? '' : 's'} activo${count === 1 ? '' : 's'}` : fallback;
+};
 
 interface StableResponsiveContainerProps {
   width?: string | number;
@@ -108,6 +125,31 @@ const RechartsResponsiveContainer: React.FC<StableResponsiveContainerProps> = ({
   );
 };
 
+const ModuleLoadingState: React.FC<{ label: string }> = ({ label }) => (
+  <div className="min-h-[420px] flex items-center justify-center rounded-xl border border-slate-900 bg-slate-950 p-8">
+    <div className="flex flex-col items-center gap-4 text-center">
+      <div className="relative h-14 w-14">
+        <div className="absolute inset-0 rounded-full border-2 border-cyan-500/20" />
+        <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-cyan-400 animate-spin" />
+      </div>
+      <div>
+        <div className="text-xs font-black uppercase tracking-[0.22em] text-slate-200">Cargando</div>
+        <div className="mt-1 text-[10px] font-mono uppercase tracking-[0.16em] text-slate-500">{label}</div>
+      </div>
+    </div>
+  </div>
+);
+
+const ModuleDataErrorState: React.FC<{ label: string }> = ({ label }) => (
+  <div className="min-h-[320px] flex items-center justify-center rounded-xl border border-rose-900/40 bg-rose-950/10 p-8 text-center">
+    <div>
+      <AlertTriangle className="mx-auto mb-3 h-8 w-8 text-rose-400" />
+      <div className="text-xs font-black uppercase tracking-[0.18em] text-rose-300">No cargo informacion</div>
+      <div className="mt-2 text-xs text-slate-400">{label}</div>
+    </div>
+  </div>
+);
+
 const getBatchStageId = (batch: Pick<Batch, 'etapaActual' | 'stage'>): StageId =>
   (batch.etapaActual || batch.stage || 'alta_pedido') as StageId;
 
@@ -121,12 +163,129 @@ const isArchivedBatch = (batch: Pick<Batch, 'status' | 'estatus'>): boolean => {
 };
 
 const isDeliveredBatch = (batch: Pick<Batch, 'etapaActual' | 'stage' | 'status' | 'estatus'>): boolean =>
-  getBatchStageId(batch) === 'embarque' || batch.status === 'ENTREGADO' || batch.estatus === 'ENTREGADO';
+  getBatchStageId(batch) === 'facturacion' || batch.status === 'ENTREGADO' || batch.estatus === 'ENTREGADO';
+
+const getCompletedPairsFromStages = (pairsByStage?: Record<string, number>, fallback?: number): number => {
+  if (fallback !== undefined) return fallback;
+  const facturacionOrder = STAGES.find(stage => stage.id === 'facturacion')?.order ?? 8;
+  const hasStageData = Object.values(pairsByStage ?? {}).some(pairs => Number(pairs || 0) > 0);
+  const completedPairs = Object.entries(pairsByStage ?? {}).reduce((sum, [stageId, pairs]) => {
+    const stageOrder = STAGES.find(stage => stage.id === stageId)?.order;
+    return stageOrder !== undefined && stageOrder >= facturacionOrder ? sum + Number(pairs || 0) : sum;
+  }, 0);
+  return completedPairs;
+};
+
+const getProducedPairsFromStages = (pairsByStage?: Record<string, number>, fallback?: number): number => {
+  if (fallback !== undefined) return fallback;
+  const productionStartOrder = STAGES.find(stage => stage.id === 'embarque')?.order ?? 7;
+  const hasStageData = Object.values(pairsByStage ?? {}).some(pairs => Number(pairs || 0) > 0);
+  const producedPairs = Object.entries(pairsByStage ?? {}).reduce((sum, [stageId, pairs]) => {
+    const stageOrder = STAGES.find(stage => stage.id === stageId)?.order;
+    return stageOrder !== undefined && stageOrder >= productionStartOrder ? sum + Number(pairs || 0) : sum;
+  }, 0);
+  return producedPairs;
+};
 
 const dateOnlyTime = (value?: string | null): number | null => {
   if (!value) return null;
   const date = new Date(`${String(value).slice(0, 10)}T12:00:00Z`);
   return Number.isNaN(date.getTime()) ? null : date.getTime();
+};
+
+const MonthInput: React.FC<{ value: string; onChange: (value: string) => void; end?: boolean; className?: string }> = ({ value, onChange, end, className }) => (
+  <input type="month" aria-label={end ? 'Mes hasta' : 'Mes desde'} value={value.slice(0, 7)} className={className}
+    onChange={event => { if (event.target.value) onChange((end ? monthEnd : monthStart)(event.target.value)); }} />
+);
+
+const plantDateTime = (value: Date = new Date()): string => {
+  if (Number.isNaN(value.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Mexico_City',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(value);
+  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find(part => part.type === type)?.value ?? '00';
+  return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
+};
+
+const parsePlantDateTime = (value?: string | null): Date | null => {
+  if (!value) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/.exec(value);
+  if (!match) {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  const [, year, month, day, hour = '12', minute = '00'] = match;
+  return new Date(Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute)));
+};
+
+const hoursBetweenPlantDateTimes = (start?: string | null, end?: string | null): number | null => {
+  const startDate = parsePlantDateTime(start);
+  const endDate = parsePlantDateTime(end);
+  if (!startDate || !endDate) return null;
+  const hours = (endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60);
+  return hours >= 0 ? hours : null;
+};
+
+// Calendar dates from the API are date-only (YYYY-MM-DD). Parsing such a string
+// with `new Date(...)` treats it as UTC midnight, so formatting it in a negative
+// offset timezone (e.g. America/Mexico_City) shifts it back one day. Parse and
+// format in UTC so the displayed day matches the stored calendar date.
+const formatPlantDateLabel = (value?: string | null): string => {
+  if (!value) return '';
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00Z` : value;
+  const date = new Date(normalized);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Intl.DateTimeFormat('es-MX', {
+    timeZone: 'UTC',
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric'
+  }).format(date);
+};
+
+const nonZeroNumber = (value: number, locale = 'es-MX'): string =>
+  value > 0 ? value.toLocaleString(locale) : '--';
+
+const nonZeroPercent = (value: number): string =>
+  value > 0 ? `${value}%` : '--';
+
+/** Mapea el nombre de área del backend (INYECCION, BANDA, CALIDAD...) a la clave interna. */
+const erpAreaKey = (area: string | undefined): string => {
+  const upper = (area ?? '').toUpperCase();
+  if (upper.includes('ALMAC')) return 'almacen';
+  if (upper.includes('INYE')) return 'inyeccion';
+  if (upper.includes('CALIDAD')) return 'calidad';
+  if (upper.includes('ADUANA')) return 'aduana';
+  if (upper.includes('BANDA')) return 'banda';
+  if (upper.includes('EMBAR')) return 'embarque';
+  if (upper.includes('FACT') || upper.includes('ENTREGA')) return 'entregas';
+  if (upper.includes('TERCERA')) return 'salidas_tercera';
+  return 'inyeccion';
+};
+
+/**
+ * Producción REAL por hora ('HH:00') de un área: agrega produccionReal de los escaneos
+ * de la tarjeta viajera (gen_por) que el backend ya entrega en productionHourly. Es
+ * throughput (pares producidos POR el depto), NO el WIP (pares EN el depto).
+ */
+const hourlyProductionForArea = (
+  rows: ReadonlyArray<{ area: string; hora: string; produccionReal: number }> | undefined,
+  areaKey: string
+): Array<{ hour: string; Pares: number }> => {
+  const byHour = new Map<string, number>();
+  for (const row of rows ?? []) {
+    if (erpAreaKey(row.area) !== areaKey) continue;
+    byHour.set(row.hora, (byHour.get(row.hora) ?? 0) + (row.produccionReal ?? 0));
+  }
+  return Array.from(byHour.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([hour, pares]) => ({ hour, Pares: pares }));
 };
 
 const isPastDueDateOnly = (value?: string | null, anchor = dateOnlyTime(new Date().toISOString()) ?? Date.now()): boolean => {
@@ -153,13 +312,85 @@ const sumUniqueProductionTarget = (rows: ProductionTargetRow[]): number => {
   return Array.from(targets.values()).reduce((sum, value) => sum + value, 0);
 };
 
+const BOTTLENECK_MINUTES_THRESHOLD = 1500;
+
+type PipelineInsightStage = {
+  id: StageId;
+  name: string;
+  lotCount: number;
+  paresCount: number;
+  avgMins: number;
+  wipPct: number;
+  saturation: 'OPTIMO' | 'SATURADO' | 'CRITICO';
+};
+
+type BottleneckInsight = {
+  primary: PipelineInsightStage | null;
+  secondary: PipelineInsightStage | null;
+  timeDriver: PipelineInsightStage | null;
+  backlog: PipelineInsightStage | null;
+  needsAttention: boolean;
+};
+
+const SATURATION_RANK: Record<PipelineInsightStage['saturation'], number> = {
+  CRITICO: 3,
+  SATURADO: 2,
+  OPTIMO: 1
+};
+
+const stageToneClass = (stage: PipelineInsightStage): string => {
+  if (stage.saturation === 'CRITICO') return 'text-red-400';
+  if (stage.saturation === 'SATURADO') return 'text-amber-500';
+  return 'text-emerald-500';
+};
+
+const sortStagesByBottleneckRisk = (stages: PipelineInsightStage[]): PipelineInsightStage[] =>
+  [...stages].sort((a, b) =>
+    SATURATION_RANK[b.saturation] - SATURATION_RANK[a.saturation]
+    || b.wipPct - a.wipPct
+    || b.paresCount - a.paresCount
+    || b.avgMins - a.avgMins
+    || b.lotCount - a.lotCount
+  );
+
+const buildBottleneckInsight = (stages: PipelineInsightStage[]): BottleneckInsight => {
+  const backlog = stages.find(stage => stage.id === 'alta_pedido' && (stage.paresCount > 0 || stage.lotCount > 0)) ?? null;
+  const productiveStages = stages.filter(stage =>
+    !['alta_pedido', 'embarque', 'facturacion'].includes(stage.id)
+    && (stage.paresCount > 0 || stage.lotCount > 0 || stage.avgMins > 0)
+  );
+  const stagesNeedingAttention = productiveStages.filter(stage =>
+    stage.saturation !== 'OPTIMO'
+    || stage.avgMins >= BOTTLENECK_MINUTES_THRESHOLD
+    || stage.wipPct >= 20
+  );
+  const rankedStages = sortStagesByBottleneckRisk(
+    stagesNeedingAttention.length > 0 ? stagesNeedingAttention : productiveStages
+  );
+  const primary = rankedStages[0] ?? null;
+  const secondary = rankedStages.find(stage => stage.id !== primary?.id) ?? null;
+  const timeDriver = [...productiveStages].sort((a, b) =>
+    b.avgMins - a.avgMins
+    || b.paresCount - a.paresCount
+    || b.lotCount - a.lotCount
+  )[0] ?? null;
+
+  return {
+    primary,
+    secondary,
+    timeDriver,
+    backlog,
+    needsAttention: stagesNeedingAttention.length > 0
+  };
+};
+
 export const DashboardEjecutivoView: React.FC = () => {
-  const { orders, batches, defects, audits, exchangeRate, currentTenant } = useDashboard();
+  const { orders, batches, defects, audits, currentTenant, dailyProdTarget, semaphoreConfig, workingHours } = useDashboard();
   
   // Base date anchor representing the current local time for days-left calculations
   const BASE_DATE = new Date();
-  const DEFAULT_FECHA_FIN = new Date().toISOString().slice(0, 10);
-  const DEFAULT_FECHA_INICIO = new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const DEFAULT_FECHA_FIN = todayPlantDate();
+  const DEFAULT_FECHA_INICIO = DEFAULT_FECHA_FIN;
   const SEMAPHORE = {
     ok: {
       fill: '#16a34a',
@@ -219,36 +450,33 @@ export const DashboardEjecutivoView: React.FC = () => {
   const [selectedStage, setSelectedStage] = useState<string>('TODOS');
   const [selectedStatus, setSelectedStatus] = useState<string>('TODOS');
   const [selectedTurno, setSelectedTurno] = useState<string>('TODOS');
-  const [isRefreshing, setIsRefreshing] = useState(false);
   const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [riskOrderLimit, setRiskOrderLimit] = useState<10 | 20 | 'ALL'>(10);
 
   // Real ERP data from BixApp (FDB → Supabase → backend)
   const [erpData, setErpData] = useState<ErpOperationalResponse | null>(null);
-  const [erpLoading, setErpLoading] = useState(false);
+  const [erpLoading, setErpLoading] = useState(backendEnabled);
+  const [erpLoadError, setErpLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!backendEnabled) return;
     let cancelled = false;
     setErpLoading(true);
+    setErpLoadError(null);
     dashboardApi.erpOperativo(fechaInicio, fechaFin)
-      .then(data => { if (!cancelled) setErpData(data); })
-      .catch(err => { if (!cancelled) console.warn('ERP ejecutivo fetch failed', err); })
+      .then(data => {
+        if (cancelled) return;
+        setErpData(data);
+      })
+      .catch(err => {
+        if (!cancelled) {
+          console.warn('ERP ejecutivo fetch failed', err);
+          setErpLoadError('Dashboard Ejecutivo');
+        }
+      })
       .finally(() => { if (!cancelled) setErpLoading(false); });
     return () => { cancelled = true; };
   }, [fechaInicio, fechaFin]);
-
-  const handleRefresh = () => {
-    setIsRefreshing(true);
-    if (backendEnabled) {
-      dashboardApi.erpOperativo(fechaInicio, fechaFin)
-        .then(data => setErpData(data))
-        .catch(err => console.warn('ERP refresh failed', err))
-        .finally(() => setIsRefreshing(false));
-    } else {
-      setTimeout(() => setIsRefreshing(false), 600);
-    }
-  };
 
   const handleClearFilters = () => {
     setFechaInicio(DEFAULT_FECHA_INICIO);
@@ -270,9 +498,9 @@ export const DashboardEjecutivoView: React.FC = () => {
 
   // Filter application - Orders
   const filteredOrders = tenantOrders.filter(o => {
-    const oDate = o.fechaAlta || o.createdAt || '';
-    if (fechaInicio && oDate && new Date(oDate) < new Date(fechaInicio)) return false;
-    if (fechaFin && oDate && new Date(oDate) > new Date(fechaFin)) return false;
+    const oDate = dateInPlantTz(o.fechaAlta || o.createdAt || '');
+    if (fechaInicio && oDate && oDate < fechaInicio) return false;
+    if (fechaFin && oDate && oDate > fechaFin) return false;
     if (selectedClient !== 'TODOS' && o.clientName !== selectedClient) return false;
     if (selectedModel !== 'TODOS' && o.modelName !== selectedModel) return false;
     if (selectedStatus !== 'TODOS' && o.status !== selectedStatus) return false;
@@ -281,9 +509,9 @@ export const DashboardEjecutivoView: React.FC = () => {
 
   // Filter application - Batches
   const filteredBatches = tenantBatches.filter(b => {
-    const bDate = b.fechaAlta || b.createdAt || '';
-    if (fechaInicio && bDate && new Date(bDate) < new Date(fechaInicio)) return false;
-    if (fechaFin && bDate && new Date(bDate) > new Date(fechaFin)) return false;
+    const bDate = dateInPlantTz(b.fechaAlta || b.createdAt || '');
+    if (fechaInicio && bDate && bDate < fechaInicio) return false;
+    if (fechaFin && bDate && bDate > fechaFin) return false;
     if (selectedClient !== 'TODOS' && b.cliente !== selectedClient) return false;
     if (selectedModel !== 'TODOS' && b.modelo !== selectedModel) return false;
     if (selectedStage !== 'TODOS' && getBatchStageId(b) !== selectedStage) return false;
@@ -303,7 +531,7 @@ export const DashboardEjecutivoView: React.FC = () => {
 
   const dashboardActiveOrders = erpData
     ? erpData.orderPipeline.filter(o => {
-      if (o.progress >= 100) return false;
+      if (o.totalPares > 0 && o.shippedPairs >= o.totalPares) return false;
       if (selectedClient !== 'TODOS' && o.cliente !== selectedClient) return false;
       if (selectedModel !== 'TODOS' && o.modelo !== selectedModel) return false;
       if (selectedStatus !== 'TODOS' && selectedStatus !== 'PROCESANDO' && selectedStatus !== 'PENDIENTE') return false;
@@ -322,7 +550,9 @@ export const DashboardEjecutivoView: React.FC = () => {
   ]));
 
   const hasPeriodData = erpData?.meta.hasPeriodData ?? true;
+  const qualityAvailable = erpData?.meta.qualityAvailable ?? !backendEnabled;
   const activeMetric = (value: number | null | undefined) => hasPeriodData ? (value ?? 0).toLocaleString() : '--';
+  const currentMetric = (value: number | null | undefined) => (value ?? 0).toLocaleString();
   const pctMetric = (value: number | null | undefined) => hasPeriodData ? `${value ?? 0}%` : '--';
   const calidadSource = erpData?.quality ?? [];
   const prodSource = erpData?.productionHourly ?? [];
@@ -330,8 +560,8 @@ export const DashboardEjecutivoView: React.FC = () => {
   // Filter application - Quality records (date already filtered by API; apply remaining filters)
   const filteredQuality = calidadSource.filter(q => {
     if (!backendEnabled) {
-      if (fechaInicio && new Date(q.fecha) < new Date(fechaInicio)) return false;
-      if (fechaFin && new Date(q.fecha) > new Date(fechaFin)) return false;
+      if (fechaInicio && q.fecha < fechaInicio) return false;
+      if (fechaFin && q.fecha > fechaFin) return false;
     }
     if (selectedModel !== 'TODOS' && q.modelo !== selectedModel) return false;
     if (selectedTurno !== 'TODOS' && q.turno !== selectedTurno) return false;
@@ -341,48 +571,39 @@ export const DashboardEjecutivoView: React.FC = () => {
   // Filter application - Hourly production (date already filtered by API; apply remaining filters)
   const filteredProdHora = prodSource.filter(p => {
     if (!backendEnabled) {
-      if (fechaInicio && new Date(p.fecha) < new Date(fechaInicio)) return false;
-      if (fechaFin && new Date(p.fecha) > new Date(fechaFin)) return false;
+      if (fechaInicio && p.fecha < fechaInicio) return false;
+      if (fechaFin && p.fecha > fechaFin) return false;
     }
     if (selectedModel !== 'TODOS' && p.modelo !== selectedModel) return false;
     if (selectedTurno !== 'TODOS' && p.turno !== selectedTurno) return false;
     return true;
   });
+  const scannedProdHora = filteredProdHora;
+  const finishedModels = (erpData?.models ?? []).filter(row =>
+    (selectedModel === 'TODOS' || row.modeloName === selectedModel)
+    && (selectedClient === 'TODOS' || row.cliente === selectedClient));
+  const finishedPairs = finishedModels.reduce((sum, row) => sum + row.paresProducidos, 0);
 
-  // Most recent date in filtered production (for hourly chart and "del día" KPI)
-  const mostRecentProdDate = filteredProdHora.reduce((max, p) => p.fecha > max ? p.fecha : max, '');
-  const todayProdHora = mostRecentProdDate
-    ? filteredProdHora.filter(p => p.fecha === mostRecentProdDate)
-    : filteredProdHora;
 
-  // 2. 第一 KPI Ratios (8 indicators)
+  const activeDashboardBatches = dashboardWipBatches.filter(b => !isDeliveredBatch(b));
+
+  // 2. KPI Ratios (8 indicators)
   // - Pedidos activos: Status PENDIENTE or PROCESANDO
   const kpiActiveOrdersCount = erpData
-    ? erpData.active.orders
+    ? (erpData.active.orders ?? 0)
     : filteredOrders.filter(o => o.status === 'PROCESANDO' || o.status === 'PENDIENTE').length;
 
   // - Lotes activos: etapa Actual !== 'embarque'
   const kpiActiveBatchesCount = erpData
-    ? erpData.active.batches
+    ? erpData.wipSummary.activeBatches
     : filteredBatches.filter(b => !isDeliveredBatch(b)).length;
 
   // - Pares activos en planta: Suma totalPares de lotes activos
   const kpiActiveParesCount = erpData
-    ? erpData.active.pairs
+    ? erpData.wipSummary.activePairs
     : filteredBatches
       .filter(b => !isDeliveredBatch(b))
       .reduce((sum, b) => sum + getBatchPairs(b), 0);
-
-  // - Producción del día: Suma producciónReal del día más reciente en el rango
-  const kpiDailyProdCount = todayProdHora.reduce((sum, p) => sum + p.produccionReal, 0);
-
-  // - Porcentaje de avance global (weighted avg by pairs)
-  const activeBatchesForProgress = filteredBatches.filter(b => !isDeliveredBatch(b));
-  const totalParesForProgress = activeBatchesForProgress.reduce((sum, b) => sum + getBatchPairs(b), 0);
-  const sumAvancePares = activeBatchesForProgress.reduce((sum, b) => sum + ((b.porcentajeAvance || 0) * getBatchPairs(b)), 0);
-  const kpiGlobalProgress = erpData
-    ? erpData.wipSummary.globalProgress
-    : totalParesForProgress > 0 ? Math.round(sumAvancePares / totalParesForProgress) : 0;
 
   // - Pedidos vencidos abiertos: fechaCompromiso < hoy AND no entregado
   const kpiOrdersInRiskCount = erpData
@@ -394,28 +615,20 @@ export const DashboardEjecutivoView: React.FC = () => {
   const totalDefectives = filteredQuality.reduce((sum, q) => sum + (q.merma + q.segundas), 0);
   const kpiDefectivePct = totalInspected > 0 ? Number(((totalDefectives / totalInspected) * 100).toFixed(2)) : 0;
 
-  // - Cumplimiento contra meta: real / meta
-  const totalRealPrs = filteredProdHora.reduce((sum, p) => sum + p.produccionReal, 0);
-  const totalMetaPrs = sumUniqueProductionTarget(filteredProdHora);
-  const kpiMetaCompliance = totalMetaPrs > 0 ? Number(((totalRealPrs / totalMetaPrs) * 100).toFixed(1)) : 0;
-  const productionStdDev = getStdDev(filteredProdHora.map(p => p.produccionReal - p.metaHora));
-  const complianceStdDev = getStdDev(filteredProdHora.map(p => p.eficiencia));
   const defectStdDev = getStdDev(filteredQuality.map(q => q.porcentajeDefectivo));
-  const progressStdDev = erpData ? 0 : getStdDev(activeBatchesForProgress.map(b => b.porcentajeAvance || 0));
   const riskStdDev = erpData ? 0 : getStdDev(filteredOrders.map(o => (o.riesgoEntrega === 'ALTO' || o.riesgoEntrega === 'VENCIDO') ? 1 : 0));
-  const todayMetaPrs = sumUniqueProductionTarget(todayProdHora);
-  const kpiDailyStatus = classifyAgainstTarget(kpiDailyProdCount, todayMetaPrs, productionStdDev);
-  const kpiProgressStatus = hasPeriodData ? classifyAgainstTarget(kpiGlobalProgress, 70, progressStdDev) : 'neutral';
-  const kpiRiskStatus = hasPeriodData ? classifyLowerIsBetter(kpiOrdersInRiskCount, 0, riskStdDev) : 'neutral';
-  const kpiDefectStatus = classifyLowerIsBetter(kpiDefectivePct, 3, defectStdDev);
-  const kpiComplianceStatus = classifyAgainstTarget(kpiMetaCompliance, 100, complianceStdDev);
+  const kpiRiskStatus = classifyLowerIsBetter(kpiOrdersInRiskCount, 0, riskStdDev);
+  const kpiDefectStatus = qualityAvailable ? classifyLowerIsBetter(kpiDefectivePct, 3, defectStdDev) : 'neutral';
 
   // Active WIP denominator
-  const totalWIPPares = erpData ? erpData.wipSummary.activePairs : filteredBatches.reduce((sum, b) => sum + getBatchPairs(b), 0);
+  const totalWIPPares = erpData
+    ? erpData.wipSummary.activePairs
+    : filteredBatches.reduce((sum, b) => sum + getBatchPairs(b), 0);
 
   // 3. Pipeline Stages mapping & stats
+  const stageSourceBatches = erpData ? activeDashboardBatches : filteredBatches;
   const fallbackPipelineStages = STAGES.map(st => {
-    const stageBatches = filteredBatches.filter(b => getBatchStageId(b) === st.id);
+    const stageBatches = stageSourceBatches.filter(b => getBatchStageId(b) === st.id);
     const stageLotesCount = stageBatches.length;
     const stageParesCount = stageBatches.reduce((sum, b) => sum + getBatchPairs(b), 0);
     const avgMinutes = stageLotesCount > 0 
@@ -441,24 +654,38 @@ export const DashboardEjecutivoView: React.FC = () => {
       wipPct
     };
   });
-  const pipelineStages = erpData?.stagePipeline.length
-    ? erpData.stagePipeline
-      .filter(row => selectedStage === 'TODOS' || row.stageId === selectedStage)
-      .map(row => ({
-        ...(STAGES.find(st => st.id === row.stageId) ?? {
-          id: row.stageId,
-          name: row.stageName,
-          order: 99,
-          color: '#64748b',
-          description: ''
-        }),
-        lotCount: row.batches,
-        paresCount: row.pairs,
-        avgMins: row.avgMinutes ?? 0,
-        saturation: row.saturation,
-        wipPct: row.wipPct
-      }))
-    : fallbackPipelineStages;
+  // Merge backend data with STAGES so every stage shows even with 0 data
+  const pipelineStages = STAGES
+    .filter(st => selectedStage === 'TODOS' || st.id === selectedStage)
+    .map(st => {
+      const backendRow = erpData?.stagePipeline.find(r => r.stageId === st.id);
+      const fallback = fallbackPipelineStages.find(f => f.id === st.id);
+      if (erpData && backendRow) {
+        // Pares/lotes EN la etapa (WIP actual) = autoritativo del backend stagePipeline
+        // (universo completo por status_depto). El lotePipeline esta filtrado a pedidos
+        // visibles y subcontaba el WIP (Inyección mostraba 30 vs ~1,530 reales: dejaba
+        // fuera los lotes inyectados sin pedido "visible"). Throughput (pares producidos)
+        // es otra métrica y vive en la vista de Producción por Área.
+        return {
+          ...(fallback ?? st),
+          lotCount: backendRow.batches,
+          paresCount: backendRow.pairs,
+          avgMins: backendRow.avgMinutes ?? 0,
+          saturation: backendRow.saturation,
+          wipPct: backendRow.wipPct
+        };
+      }
+      if (erpData && fallback) {
+        // Etapa sin WIP en el backend (p. ej. estabilización, sin depto propio): conserva
+        // el conteo del lotePipeline para no perder etapas que el backend no agrupa.
+        return { ...fallback, avgMins: backendRow?.avgMinutes ?? fallback.avgMins, saturation: backendRow?.saturation ?? fallback.saturation };
+      }
+      if (backendRow) {
+        return { ...st, lotCount: backendRow.batches, paresCount: backendRow.pairs, avgMins: backendRow.avgMinutes ?? 0, saturation: backendRow.saturation, wipPct: backendRow.wipPct };
+      }
+      return fallback ?? { ...st, lotCount: 0, paresCount: 0, avgMins: 0, saturation: 'OPTIMO' as const, wipPct: 0 };
+    });
+  const bottleneckInsight = buildBottleneckInsight(pipelineStages);
 
   // 4. Panel derecho de alertas dinámicas (Critical Alerts)
   const generatedAlerts: { id: string; level: 'crítico' | 'advertencia' | 'informativo'; title: string; desc: string; target: string; time: string }[] = [];
@@ -472,8 +699,8 @@ export const DashboardEjecutivoView: React.FC = () => {
         id: `alt-mov-${b.id}`,
         level: b.tiempoEnEtapaMinutos! > 3000 ? 'crítico' : 'advertencia',
         title: 'Lote Retenido sin Movimiento',
-        desc: `Tarv. ${b.tarjetaViajera} detenido en ${STAGES.find(s => s.id === getBatchStageId(b))?.name || getBatchStageId(b)} por soplado residual.`,
-        target: b.id,
+        desc: `Tarv. ${batchLoteDisplay(b)} detenido en ${STAGES.find(s => s.id === getBatchStageId(b))?.name || getBatchStageId(b)} por soplado residual.`,
+        target: batchLoteDisplay(b),
         time: `${Math.round(b.tiempoEnEtapaMinutos! / 60)} horas`
       });
     });
@@ -506,7 +733,7 @@ export const DashboardEjecutivoView: React.FC = () => {
         level: 'crítico',
         title: 'Mermas Fuera de Tolerancia',
         desc: `Modelo ${q.modelo} (${q.color}) reporta un ${q.porcentajeDefectivo}% defectivo.`,
-        target: `Lote ${q.lote}`,
+        target: `Lote ${loteDisplay(q.lote)}`,
         time: `Turno ${q.turno}`
       });
     });
@@ -528,32 +755,8 @@ export const DashboardEjecutivoView: React.FC = () => {
   const SHOW_ALERTS_TOWER = false;
 
   // 5. Gráficas inferiores computations
-  // - Producción real vs meta por hora del día, agregada sobre TODO el rango
-  //   seleccionado. Antes se usaba solo el día más reciente, por lo que al
-  //   cambiar las fechas la gráfica no se movía (los escaneos reales de
-  //   inyección/banda terminan el 2026-04-20). Agregando el rango completo la
-  //   gráfica responde a cualquier cambio de fecha inicio/fin.
-  const hourlyChartData: Record<string, { value: number; target: number }> = {};
-  const hourlyTargetSlots = new Set<string>();
-  for (const p of filteredProdHora) {
-    if (!hourlyChartData[p.hora]) hourlyChartData[p.hora] = { value: 0, target: 0 };
-    hourlyChartData[p.hora].value += p.produccionReal;
-    const targetKey = productionTargetKey(p);
-    if (!hourlyTargetSlots.has(targetKey)) {
-      hourlyChartData[p.hora].target += p.metaHora;
-      hourlyTargetSlots.add(targetKey);
-    }
-  }
-  const hasHourlyData = filteredProdHora.length > 0;
-  // Días reales con escaneos de producción dentro del rango (para el subtítulo).
-  const prodDatesInRange = Array.from(new Set(filteredProdHora.map(p => p.fecha))).sort();
-  const hourlyStdDev = getStdDev(Object.values(hourlyChartData).map(d => d.value - d.target));
-  const finalHourlyData = Array.from({ length: 24 }, (_, hour) => {
-    const label = `${String(hour).padStart(2, '0')}:00`;
-    const data = hourlyChartData[label] || { value: 0, target: 0 };
-      const status = classifyAgainstTarget(data.value, data.target, hourlyStdDev);
-      return { label, value: data.value, target: data.target, color: SEMAPHORE[status].fill, status };
-  });
+  const selectedTodayOnly = fechaInicio === fechaFin && fechaInicio === todayPlantDate();
+  const noScansToday = Boolean(erpData && selectedTodayOnly && scannedProdHora.length === 0);
 
   // - Pares por etapa
   const stageParesChartData = pipelineStages.map(st => ({
@@ -564,10 +767,7 @@ export const DashboardEjecutivoView: React.FC = () => {
 
   // - Top 5 modelos producidos
   const modelCount: Record<string, number> = {};
-  dashboardWipBatches.forEach(b => {
-    const modelKey = b.modelo || b.modelName || 'Otro';
-    modelCount[modelKey] = (modelCount[modelKey] || 0) + getBatchPairs(b);
-  });
+  finishedModels.forEach(row => { modelCount[row.modeloName] = (modelCount[row.modeloName] || 0) + row.paresProducidos; });
   const top5ModelsData = Object.entries(modelCount)
     .map(([label, value]) => ({ label, value }))
     .sort((a,b) => b.value - a.value)
@@ -686,22 +886,28 @@ export const DashboardEjecutivoView: React.FC = () => {
       return a.daysLeft - b.daysLeft;
     });
   const erpRiskOrders = (erpData?.orderRisk.rows ?? [])
-    .filter(o => temporalFiltersApplied || o.progress < 100)
-    .map(o => ({
+    .filter(o => temporalFiltersApplied || o.totalPares <= 0 || o.shippedPairs < o.totalPares)
+    .map(o => {
+      // Producción temporal: lotes que ya llegaron a embarque o facturación.
+      const producedPairs = getProducedPairsFromStages(o.pairsByStage, o.producedPairs ?? o.shippedPairs ?? 0);
+      const displayProgress = o.totalPares > 0 ? Math.min(100, Math.round((producedPairs / o.totalPares) * 100)) : 0;
+      return {
       ...o,
       clientName: o.cliente,
       quantity: o.totalPares,
       modelName: o.modelo || 'Varios modelos',
-      porcentajeAvance: o.progress,
+      producedPairs,
+      porcentajeAvance: displayProgress,
       deliveryDate: o.fechaCompromiso || '',
-      status: o.progress >= 100 ? 'COMPLETADO' : 'PROCESANDO',
-      estatus: o.progress >= 100 ? 'COMPLETADO' : 'PROCESANDO',
+      status: o.totalPares > 0 && o.shippedPairs >= o.totalPares ? 'COMPLETADO' : 'PROCESANDO',
+      estatus: o.totalPares > 0 && o.shippedPairs >= o.totalPares ? 'COMPLETADO' : 'PROCESANDO',
       daysLeft: o.daysLeft ?? 999,
       dominantStage: STAGES.find(s => s.id === o.dominantStage)?.name || o.dominantStage,
       displayRisk: o.risk,
       savedCloseRisk: o.risk,
-      isClosed: o.progress >= 100
-    }))
+      isClosed: o.totalPares > 0 && o.shippedPairs >= o.totalPares
+      };
+    })
     .sort((a, b) => {
       const riskDiff = riskRank[b.displayRisk] - riskRank[a.displayRisk];
       if (riskDiff !== 0) return riskDiff;
@@ -716,54 +922,24 @@ export const DashboardEjecutivoView: React.FC = () => {
   const canExpandRiskOrders = riskOrders.length > 10;
   const riskOrderLimitLabel = riskOrderLimit === 'ALL' ? 'TODOS' : riskOrderLimit;
 
+  if (backendEnabled && erpLoading && !erpData) {
+    return <ModuleLoadingState label="Dashboard Ejecutivo" />;
+  }
+
+  if (backendEnabled && erpLoadError && !erpData) {
+    return <ModuleDataErrorState label={erpLoadError} />;
+  }
+
   return (
     <div className="flex flex-col gap-6">
-      
-      {/* 1. Header & Quick Actions */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center bg-slate-900 border border-slate-800 p-5 rounded-lg shadow-xl gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping inline-block" />
-            <h1 className="text-xl font-black font-mono text-cyan-400 uppercase tracking-widest leading-none">
-              Plasyect Torre de Control
-            </h1>
-          </div>
-          <p className="text-xs text-slate-400 mt-1 font-sans">
-            Módulo Directivo para Dirección General. Integración completa de inyección de EVA, mermas y cuellos de botella.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="text-right mr-3 hidden lg:block border-r border-slate-850 pr-4">
-            <span className="text-[9px] font-mono font-black text-slate-500 uppercase tracking-wider block">MXN/USD MANUAL RATE</span>
-            <span className="text-xs font-bold font-mono text-emerald-400">$1 USD = {exchangeRate} MXN</span>
-          </div>
-          <button 
-            id="btn-exec-refresh"
-            onClick={handleRefresh}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-805 hover:bg-slate-800 border border-slate-700 rounded text-xs text-slate-300 font-mono font-bold transition-all"
-          >
-            <Repeat className={`w-3.5 h-3.5 ${(isRefreshing || erpLoading) ? 'animate-spin text-cyan-400' : ''}`} />
-            {isRefreshing || erpLoading ? 'CARGANDO...' : 'ACTUALIZAR'}
-          </button>
-        </div>
-      </div>
-
       {/* 2. Filtros Superiores Superior Filters */}
-      <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg shadow-lg space-y-3">
-        <div className="flex items-center justify-between border-b border-slate-850 pb-2">
-          <span className="text-xs font-mono font-bold tracking-widest text-slate-400 uppercase flex items-center gap-1.5">
-            <Briefcase className="w-3.5 h-3.5 text-cyan-400" />
-            Parámetros de Filtración Operativa
-          </span>
-          <button 
-            id="btn-exec-clear"
-            onClick={handleClearFilters}
-            className="text-[10px] text-slate-500 hover:text-red-400 font-mono underline transition"
-          >
-            LIMPIAR FILTROS
-          </button>
-        </div>
-
+      <CompactFilterPanel
+        id="dashboard-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={handleClearFilters}
+        summary={`${fechaInicio} → ${fechaFin} · ${filterSummary([selectedClient, selectedModel, selectedStage, selectedStatus, selectedTurno].filter(value => value !== 'TODOS'), 'Todos')}`}
+      >
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3">
           {/* Fecha Inicio */}
           <div className="space-y-1">
@@ -861,7 +1037,7 @@ export const DashboardEjecutivoView: React.FC = () => {
 
           {/* Turno */}
           <div className="space-y-1">
-            <label className="text-[10px] font-mono text-slate-500 uppercase block font-bold">TURNO</label>
+            <label className="text-[10px] font-mono text-slate-500 uppercase block font-bold">TURNO (SALIDAS POR ÁREA)</label>
             <select 
               id="f-turno"
               value={selectedTurno}
@@ -875,15 +1051,21 @@ export const DashboardEjecutivoView: React.FC = () => {
             </select>
           </div>
         </div>
-      </div>
+      </CompactFilterPanel>
 
-      {/* 3. Primera Fila de KPIs (8 clean, executive cards) */}
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+      {noScansToday && (
+        <div className="border border-amber-300 bg-amber-50 px-4 py-3 rounded-lg text-slate-800 font-mono text-xs flex flex-col md:flex-row md:items-center md:justify-between gap-1">
+          <span className="font-black uppercase tracking-wider text-amber-700">Sin tarjetas viajeras escaneadas hoy</span>
+          <span className="text-[10px] text-slate-600">El filtro está en {fechaInicio}. Ultimo escaneo FDB: {erpData?.meta.dataMaxDate ?? '--'}.</span>
+        </div>
+      )}
+
+      <section aria-label="Indicadores de planta" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Card 1: Pedidos Activos */}
         <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-md">
           <span className="text-[9px] font-bold font-mono text-slate-500 uppercase tracking-widest block">PEDIDOS ACTIVOS</span>
           <div className="mt-2 text-2xl font-black font-mono text-cyan-400">
-            {activeMetric(kpiActiveOrdersCount)}
+            {currentMetric(kpiActiveOrdersCount)}
           </div>
           <span className="text-[10px] text-slate-550 block mt-1 font-mono">Sin archivadas/term.</span>
         </div>
@@ -892,7 +1074,7 @@ export const DashboardEjecutivoView: React.FC = () => {
         <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-md">
           <span className="text-[9px] font-bold font-mono text-slate-500 uppercase tracking-widest block">LOTES ACTIVOS</span>
           <div className="mt-2 text-2xl font-black font-mono text-blue-400">
-            {activeMetric(kpiActiveBatchesCount)}
+            {currentMetric(kpiActiveBatchesCount)}
           </div>
           <span className="text-[10px] text-slate-550 block mt-1 font-mono">En líneas operativas</span>
         </div>
@@ -901,62 +1083,40 @@ export const DashboardEjecutivoView: React.FC = () => {
         <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-md">
           <span className="text-[9px] font-bold font-mono text-slate-500 uppercase tracking-widest block">PARES EN PLANTA</span>
           <div className="mt-2 text-xl font-black font-mono text-indigo-400">
-            {activeMetric(kpiActiveParesCount)}
+            {currentMetric(kpiActiveParesCount)}
           </div>
           <span className="text-[10px] text-slate-550 block mt-1 font-mono">Tránsito WIP Total</span>
-        </div>
-
-        {/* Card 4: Producción del Día */}
-        <div className={`bg-slate-900 border p-4 rounded-lg flex flex-col justify-between shadow-md border-l-4 ${SEMAPHORE[kpiDailyStatus].border} ${SEMAPHORE[kpiDailyStatus].bg}`}>
-          <span className="text-[9px] font-bold font-mono text-slate-500 uppercase tracking-widest block">PROD. DEL DÍA</span>
-          <div className={`mt-2 text-xl font-black font-mono ${SEMAPHORE[kpiDailyStatus].text}`}>
-            {kpiDailyProdCount.toLocaleString()}
-          </div>
-          <span className={`text-[10px] block mt-1 font-mono ${SEMAPHORE[kpiDailyStatus].text}`}>
-            Meta {todayMetaPrs.toLocaleString()} / σ {Math.round(productionStdDev)}
-          </span>
-        </div>
-
-        {/* Card 5: Avance Global */}
-        <div className={`bg-slate-900 border p-4 rounded-lg flex flex-col justify-between shadow-md ${SEMAPHORE[kpiProgressStatus].border} ${SEMAPHORE[kpiProgressStatus].bg}`}>
-          <span className="text-[9px] font-bold font-mono text-slate-500 uppercase tracking-widest block">AVANCE WIP REAL</span>
-          <div className="mt-2 flex items-baseline gap-1">
-            <span className={`text-2xl font-black font-mono ${SEMAPHORE[kpiProgressStatus].text}`}>{pctMetric(kpiGlobalProgress)}</span>
-          </div>
-          <div className="w-full bg-slate-950 rounded-full h-1 mt-1.5 overflow-hidden">
-            <div className="h-full transition-all duration-300" style={{ width: `${hasPeriodData ? Math.min(kpiGlobalProgress, 100) : 0}%`, backgroundColor: SEMAPHORE[kpiProgressStatus].fill }} />
-          </div>
-          <span className={`text-[10px] block mt-1 font-mono ${SEMAPHORE[kpiProgressStatus].text}`}>Embarcado/total activos</span>
         </div>
 
         {/* Card 6: Pedidos vencidos abiertos */}
         <div className={`bg-slate-900 border p-4 rounded-lg flex flex-col justify-between shadow-md transition-colors ${SEMAPHORE[kpiRiskStatus].border} ${SEMAPHORE[kpiRiskStatus].bg}`}>
           <span className="text-[9px] font-bold font-mono text-slate-500 uppercase tracking-widest block">PEDIDOS VENCIDOS ABIERTOS</span>
           <div className={`mt-2 text-2xl font-black font-mono ${SEMAPHORE[kpiRiskStatus].text}`}>
-            {activeMetric(kpiOrdersInRiskCount)}
+            {currentMetric(kpiOrdersInRiskCount)}
           </div>
           <span className={`text-[10px] block mt-1 font-mono ${SEMAPHORE[kpiRiskStatus].text}`}>
             Abiertos fuera compromiso
           </span>
         </div>
 
+      </section>
+
+      <ExecutiveProduction key={`${fechaInicio}:${fechaFin}`} start={fechaInicio} end={fechaFin}
+        production={filteredProdHora} productionLoading={erpLoading}
+        productionError={Boolean(erpLoadError)}
+        filtered={selectedModel !== 'TODOS' || selectedTurno !== 'TODOS'} />
+
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
         {/* Card 7: Porcentaje Defectivo */}
         <div className={`bg-slate-900 border p-4 rounded-lg flex flex-col justify-between shadow-md ${SEMAPHORE[kpiDefectStatus].border} ${SEMAPHORE[kpiDefectStatus].bg}`}>
           <span className="text-[9px] font-bold font-mono text-slate-500 uppercase tracking-widest block">Defectos Globales</span>
           <div className={`mt-2 text-xl font-black font-mono ${SEMAPHORE[kpiDefectStatus].text}`}>
-            {kpiDefectivePct}%
+            {qualityAvailable ? `${kpiDefectivePct}%` : 'N/D'}
           </div>
-          <span className={`text-[10px] block mt-1 font-mono ${SEMAPHORE[kpiDefectStatus].text}`}>Meta máx 3% / σ {defectStdDev.toFixed(1)}</span>
+          <span className={`text-[10px] block mt-1 font-mono ${SEMAPHORE[kpiDefectStatus].text}`}>{qualityAvailable ? `Meta máx 3% / σ ${defectStdDev.toFixed(1)}` : 'Sin defectos reales en FDB'}</span>
         </div>
 
-        {/* Card 8: Cumplimiento Meta */}
-        <div className={`bg-slate-900 border p-4 rounded-lg flex flex-col justify-between shadow-md ${SEMAPHORE[kpiComplianceStatus].border} ${SEMAPHORE[kpiComplianceStatus].bg}`}>
-          <span className="text-[9px] font-bold font-mono text-slate-500 uppercase tracking-widest block">EFICIENCIA META</span>
-          <div className={`mt-2 text-xl font-black font-mono ${SEMAPHORE[kpiComplianceStatus].text}`}>
-            {kpiMetaCompliance}%
-          </div>
-          <span className={`text-[10px] block mt-1 font-mono ${SEMAPHORE[kpiComplianceStatus].text}`}>Meta 100% / σ {complianceStdDev.toFixed(1)}</span>
-        </div>
+
       </div>
 
       {/* 5. Second Section: Pipeline horizontal por etapa + Panel derecho de alertas */}
@@ -1006,7 +1166,7 @@ export const DashboardEjecutivoView: React.FC = () => {
                     {/* Metrics in stage */}
                     <div className="mt-3 space-y-1 bg-slate-900/50 p-1.5 rounded">
                       <div className="flex justify-between text-[11px] font-mono">
-                        <span className="text-slate-500">Lotes:</span>
+                        <span className="text-slate-500">{st.id === 'alta_pedido' ? 'Renglones:' : 'Lotes:'}</span>
                         <span className="font-bold text-slate-200">{st.lotCount}</span>
                       </div>
                       <div className="flex justify-between text-[11px] font-mono">
@@ -1019,10 +1179,10 @@ export const DashboardEjecutivoView: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Percentage WIP */}
+                    {/* WIP % (Alta de Pedido es backlog pre-producción, no WIP de piso) */}
                     <div className="mt-3 pt-1 border-t border-slate-900 text-[10px] font-mono font-black flex justify-between text-slate-500">
-                      <span>WIP %</span>
-                      <span className="text-pink-400">{st.wipPct}%</span>
+                      <span>{st.id === 'alta_pedido' ? 'Backlog' : 'WIP %'}</span>
+                      <span className="text-pink-400">{st.id === 'alta_pedido' ? 'pre-prod' : `${st.wipPct}%`}</span>
                     </div>
                   </div>
                 );
@@ -1031,7 +1191,32 @@ export const DashboardEjecutivoView: React.FC = () => {
           </div>
 
           <div className="mt-4 p-2 bg-slate-950 border border-slate-850 rounded text-[10px] text-slate-400 font-mono leading-relaxed">
-            <span className="font-bold text-cyan-400">INFO DE CUELLOS DE BOTELLA:</span> Los procesos con demora acumulada de más de 1,500 minutos, representados en color <span className="text-red-400 font-bold">Rojo</span>, corresponden principalmente a las fases de <strong className="text-purple-400">Banda (Trimado/Detallado)</strong> y <strong className="text-purple-400">Estabilización</strong> por enfriamiento molecular natural de la resina EVA inyectada.
+            <span className="font-bold text-cyan-400">INSIGHT IA DE CUELLOS DE BOTELLA:</span>{' '}
+            {bottleneckInsight.primary ? (
+              <>
+                <strong className={`font-bold ${stageToneClass(bottleneckInsight.primary)}`}>
+                  {bottleneckInsight.primary.name}
+                </strong>
+                {bottleneckInsight.needsAttention ? ' es la restricción principal' : ' es la cola productiva más grande sin saturación crítica'}: {bottleneckInsight.primary.paresCount.toLocaleString()} pares en {bottleneckInsight.primary.lotCount.toLocaleString()} lotes ({bottleneckInsight.primary.wipPct}% del WIP, {bottleneckInsight.primary.avgMins.toLocaleString()} min prom.).
+                {bottleneckInsight.timeDriver && bottleneckInsight.timeDriver.id !== bottleneckInsight.primary.id && bottleneckInsight.timeDriver.avgMins > 0 && (
+                  <>
+                    {' '}Mayor permanencia en <strong className={`font-bold ${stageToneClass(bottleneckInsight.timeDriver)}`}>{bottleneckInsight.timeDriver.name}</strong> con {bottleneckInsight.timeDriver.avgMins.toLocaleString()} min prom.; revisar primero lotes antiguos ahí.
+                  </>
+                )}
+                {bottleneckInsight.secondary && bottleneckInsight.needsAttention && (
+                  <>
+                    {' '}Segundo foco: <strong className={`font-bold ${stageToneClass(bottleneckInsight.secondary)}`}>{bottleneckInsight.secondary.name}</strong> ({bottleneckInsight.secondary.paresCount.toLocaleString()} pares, {bottleneckInsight.secondary.wipPct}% WIP).
+                  </>
+                )}
+                {bottleneckInsight.backlog && (
+                  <>
+                    {' '}Programación suma {bottleneckInsight.backlog.paresCount.toLocaleString()} pares en el estado actual de planta; aún no son producción por escaneo.
+                  </>
+                )}
+              </>
+            ) : (
+              <>Sin WIP productivo en el filtro actual; no hay cuello de botella medible con estos datos.</>
+            )}
           </div>
         </div>
 
@@ -1090,64 +1275,10 @@ export const DashboardEjecutivoView: React.FC = () => {
       </div>
 
       {/* 4. Gráficas */}
-      <div className="order-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+      <div className="order-0 grid grid-cols-1 md:grid-cols-2 gap-4">
         
-        {/* Chart 1: Producción por hora */}
-        <div className="md:col-span-2 xl:col-span-3 bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[390px]">
-          <div>
-            <h4 className="text-[10px] font-black font-mono text-cyan-400 uppercase tracking-widest border-b border-slate-850 pb-1.5 flex items-center gap-1">
-              <Activity className="w-3.5 h-3.5" />
-              PRODUCCIÓN HORARIA
-            </h4>
-            <p className="text-[9px] text-slate-500 font-sans mt-1">
-              Real vs meta por hora del día, agregado en el rango {fechaInicio} → {fechaFin}
-              {prodDatesInRange.length > 0 && (
-                <span className="text-slate-600"> · {prodDatesInRange.length} día{prodDatesInRange.length > 1 ? 's' : ''} con escaneos ({prodDatesInRange[0]}{prodDatesInRange.length > 1 ? ` … ${prodDatesInRange[prodDatesInRange.length - 1]}` : ''})</span>
-              )}
-              . Verde meta, amarillo bajo 1σ, rojo bajo 1σ+
-            </p>
-          </div>
-          {!hasHourlyData ? (
-            <div className="h-[270px] mt-4 flex flex-col items-center justify-center text-center gap-1">
-              <Activity className="w-6 h-6 text-slate-700" />
-              <p className="text-[11px] font-mono text-slate-500">Sin escaneos de producción en el rango seleccionado.</p>
-              <p className="text-[9px] font-sans text-slate-600">Ajusta las fechas: ultimo escaneo FDB {erpData?.meta.dataMaxDate ?? '--'}.</p>
-            </div>
-          ) : (
-          <div className="overflow-x-auto mt-4">
-          <div className="h-[270px] min-w-[480px] flex items-end justify-between gap-1 pt-5">
-            {finalHourlyData.map((d, i) => {
-              const maxVal = Math.max(...finalHourlyData.map(item => Math.max(item.value, item.target)), 1);
-              const pct = (d.value / maxVal) * 100;
-              const targetPct = d.target > 0 ? (d.target / maxVal) * 100 : 0;
-              return (
-                <div key={i} className="flex-1 flex flex-col items-center justify-end h-full group relative" title={`${d.value} pares / meta ${d.target}`}>
-                  <div className="absolute bottom-full left-1/2 -translate-x-1/2 bg-slate-950 border border-slate-800 text-[8px] font-mono p-1 rounded opacity-0 group-hover:opacity-100 transition duration-150 z-20 pointer-events-none text-cyan-400 whitespace-nowrap">
-                    {d.value.toLocaleString()} / {d.target.toLocaleString()} prs
-                  </div>
-                  <div className="w-full h-full flex items-end relative">
-                    {d.target > 0 && (
-                      <span
-                        className="absolute left-0 right-0 border-t border-dashed border-slate-500/80"
-                        style={{ bottom: `${targetPct}%` }}
-                      />
-                    )}
-                    <div
-                      className="w-full rounded-t-sm hover:shadow-md transition-all duration-300"
-                      style={{ height: `${Math.max(pct, d.value > 0 ? 3 : 1)}%`, backgroundColor: d.target > 0 ? d.color : '#cbd5e1' }}
-                    />
-                  </div>
-                  <span className="text-[8px] font-mono text-slate-550 mt-1">{d.label.split(':')[0]}h</span>
-                </div>
-              );
-            })}
-          </div>
-          </div>
-          )}
-        </div>
-
         {/* Chart 2: Pares por etapa */}
-        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[338px]">
+        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[350px]">
           <div>
             <h4 className="text-[10px] font-black font-mono text-cyan-400 uppercase tracking-widest border-b border-slate-850 pb-1.5 flex items-center gap-1">
               <Layers className="w-3.5 h-3.5" />
@@ -1155,13 +1286,13 @@ export const DashboardEjecutivoView: React.FC = () => {
             </h4>
             <p className="text-[9px] text-slate-500 font-sans mt-1">Color por saturación de WIP y tiempo en etapa</p>
           </div>
-          <div className="h-[208px] mt-4 flex items-end justify-between gap-1.5 pt-5">
+          <div className="h-[260px] mt-4 flex items-end justify-between gap-1.5 pt-5">
             {stageParesChartData.map((d, i) => {
               const maxVal = Math.max(...stageParesChartData.map(item => item.value), 1);
               const pct = (d.value / maxVal) * 100;
               return (
                 <div key={i} className="flex-1 flex flex-col items-center justify-end h-full group relative" title={`${d.value} pares`}>
-                  <div className="absolute bottom-full left-1/2 -translate-x-1/2 bg-slate-950 border border-slate-800 text-[8px] font-mono p-1 rounded opacity-0 group-hover:opacity-100 transition duration-150 z-20 pointer-events-none text-indigo-400 whitespace-nowrap">
+                  <div className="absolute bottom-full left-1/2 -translate-x-1/2 bg-white border border-slate-200 shadow-sm text-[8px] font-mono p-1 rounded opacity-0 group-hover:opacity-100 transition duration-150 z-20 pointer-events-none text-black whitespace-nowrap">
                     {d.value.toLocaleString()} prs
                   </div>
                   <div 
@@ -1176,7 +1307,7 @@ export const DashboardEjecutivoView: React.FC = () => {
         </div>
 
         {/* Chart 3: Top 5 modelos */}
-        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[338px]">
+        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[350px]">
           <div>
             <h4 className="text-[10px] font-black font-mono text-cyan-400 uppercase tracking-widest border-b border-slate-850 pb-1.5 flex items-center gap-1">
               <Briefcase className="w-3.5 h-3.5" />
@@ -1192,7 +1323,7 @@ export const DashboardEjecutivoView: React.FC = () => {
                 <div key={id} className="text-[10px] font-mono space-y-0.5">
                   <div className="flex justify-between text-slate-350">
                     <span className="truncate pr-1 block max-w-[170px]">{item.label}</span>
-                    <span className="font-bold">{item.value.toLocaleString()} prs</span>
+                    <span className="font-bold">{item.value.toLocaleString()}</span>
                   </div>
                   <div className="w-full bg-slate-950 rounded-full h-1.5 overflow-hidden">
                     <div className="bg-gradient-to-r from-blue-500 to-cyan-400 h-full rounded-full" style={{ width: `${pct}%` }} />
@@ -1204,7 +1335,7 @@ export const DashboardEjecutivoView: React.FC = () => {
         </div>
 
         {/* Chart 4: Defectos (Pareto) */}
-        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[338px]">
+        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[350px]">
           <div>
             <h4 className="text-[10px] font-black font-mono text-pink-400 uppercase tracking-widest border-b border-slate-850 pb-1.5 flex items-center gap-1">
               <AlertTriangle className="w-3.5 h-3.5" />
@@ -1236,7 +1367,7 @@ export const DashboardEjecutivoView: React.FC = () => {
         </div>
 
         {/* Chart 5: Pedidos por estatus */}
-        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[338px]">
+        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[350px]">
           <div>
             <h4 className="text-[10px] font-black font-mono text-cyan-400 uppercase tracking-widest border-b border-slate-850 pb-1.5 flex items-center gap-1">
               <Activity className="w-3.5 h-3.5" />
@@ -1262,7 +1393,7 @@ export const DashboardEjecutivoView: React.FC = () => {
         </div>
 
         {/* Chart 6: Estados de producción */}
-        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[338px]">
+        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[350px]">
           <div>
             <h4 className="text-[10px] font-black font-mono text-cyan-400 uppercase tracking-widest border-b border-slate-850 pb-1.5 flex items-center gap-1">
               <ShieldCheck className="w-3.5 h-3.5" />
@@ -1293,7 +1424,7 @@ export const DashboardEjecutivoView: React.FC = () => {
         </div>
 
         {/* Chart 7: Cumplimiento por turno */}
-        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[338px]">
+        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[350px]">
           <div>
             <h4 className="text-[10px] font-black font-mono text-cyan-400 uppercase tracking-widest border-b border-slate-850 pb-1.5 flex items-center gap-1">
               <Clock className="w-3.5 h-3.5" />
@@ -1301,12 +1432,12 @@ export const DashboardEjecutivoView: React.FC = () => {
             </h4>
             <p className="text-[9px] text-slate-500 font-sans mt-1">Real contra meta, clasificado con desviación estándar</p>
           </div>
-          <div className="h-[208px] mt-4 flex items-end justify-between gap-4 pt-5">
+          <div className="h-[260px] mt-4 flex items-end justify-between gap-4 pt-5">
             {shiftComplianceData.map((d) => {
               const pct = Math.min(d.value, 120);
               return (
                 <div key={d.label} className="flex-1 h-full flex flex-col justify-end items-center group relative">
-                  <div className="absolute bottom-full left-1/2 -translate-x-1/2 bg-slate-950 border border-slate-800 text-[8px] font-mono p-1 rounded opacity-0 group-hover:opacity-100 transition z-20 pointer-events-none text-cyan-400 whitespace-nowrap">
+                  <div className="absolute bottom-full left-1/2 -translate-x-1/2 bg-white border border-slate-200 shadow-sm text-[8px] font-mono p-1 rounded opacity-0 group-hover:opacity-100 transition z-20 pointer-events-none text-black whitespace-nowrap">
                     {d.real.toLocaleString()} / {d.target.toLocaleString()} prs
                   </div>
                   <div className="w-full rounded-t-sm transition" style={{ height: `${pct / 1.2}%`, backgroundColor: d.color }} />
@@ -1319,7 +1450,7 @@ export const DashboardEjecutivoView: React.FC = () => {
         </div>
 
         {/* Chart 8: Calidad por área */}
-        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[338px]">
+        <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col justify-between shadow-lg min-h-[350px]">
           <div>
             <h4 className="text-[10px] font-black font-mono text-cyan-400 uppercase tracking-widest border-b border-slate-850 pb-1.5 flex items-center gap-1">
               <ShieldAlert className="w-3.5 h-3.5" />
@@ -1378,6 +1509,8 @@ export const DashboardEjecutivoView: React.FC = () => {
         </div>
 
         <div className="overflow-x-auto border border-slate-950 rounded">
+          <PaginatedTable<(typeof displayedRiskOrders)[number]> data={displayedRiskOrders}>
+            {pageRows => (
           <table className="w-full text-left text-xs text-slate-400 border-collapse">
             <thead className="bg-slate-950 text-[10px] font-mono font-bold text-slate-500 uppercase tracking-wider">
               <tr>
@@ -1385,6 +1518,7 @@ export const DashboardEjecutivoView: React.FC = () => {
                 <th className="p-3 border-b border-slate-900">CLIENTE / OC</th>
                 <th className="p-3 border-b border-slate-900">MODELO / COLOR</th>
                 <th className="p-3 border-b border-slate-900 text-right">TOTAL PARES</th>
+                <th className="p-3 border-b border-slate-900 text-right">PARES FALTANTES</th>
                 <th className="p-3 border-b border-slate-900 text-center">AVANCE</th>
                 <th className="p-3 border-b border-slate-900">COMPROMISO</th>
                 <th className="p-3 border-b border-slate-900 text-right">DÍAS RESTANTES</th>
@@ -1393,9 +1527,14 @@ export const DashboardEjecutivoView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-950">
-              {displayedRiskOrders.map((o) => {
+              {pageRows.map((o) => {
                 const isPassed = o.daysLeft <= 0;
-                const isUrgent = o.daysLeft > 0 && o.daysLeft <= 5;
+                const isUrgent = o.daysLeft > 0 && o.daysLeft <= semaphoreConfig.yellowDays;
+                // Faltantes siguen la misma regla que pares producidos: embarque en adelante.
+                const completedPairs = (o as any).producedPairs != null
+                  ? Number((o as any).producedPairs)
+                  : Math.round(o.quantity * ((o.porcentajeAvance || 0) / 100));
+                const paresFaltantes = Math.max(0, o.quantity - completedPairs);
 
                 return (
                   <tr key={o.id} className="hover:bg-slate-850/40 transition-colors">
@@ -1416,6 +1555,9 @@ export const DashboardEjecutivoView: React.FC = () => {
                     <td className="p-3 text-right font-mono text-slate-200">
                       {o.quantity.toLocaleString()}
                     </td>
+                    <td className="p-3 text-right font-mono font-bold text-amber-300">
+                      {paresFaltantes.toLocaleString()}
+                    </td>
                     <td className="p-3">
                       <div className="flex flex-col items-center justify-center max-w-[100px] mx-auto">
                         <span className="text-[10px] font-mono font-bold text-slate-300">{o.porcentajeAvance}%</span>
@@ -1425,7 +1567,7 @@ export const DashboardEjecutivoView: React.FC = () => {
                       </div>
                     </td>
                     <td className="p-3 font-mono text-[11px] text-slate-400">
-                      {new Date(o.fechaCompromiso || '').toLocaleDateString('es-MX', { year: 'numeric', month: 'short', day: 'numeric' })}
+                      {formatPlantDateLabel(o.fechaCompromiso)}
                     </td>
                     <td className="p-3 text-right font-mono font-black">
                       {isPassed ? (
@@ -1468,19 +1610,22 @@ export const DashboardEjecutivoView: React.FC = () => {
               })}
               {displayedRiskOrders.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="p-6 text-center text-[11px] text-slate-500 font-mono uppercase">
+                  <td colSpan={10} className="p-6 text-center text-[11px] text-slate-500 font-mono uppercase">
                     Sin pedidos con esos filtros.
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
+            )}
+          </PaginatedTable>
         </div>
       </div>
 
     </div>
   );
 };
+
 
 /* 2. Pipeline por Lote View */
 export const PipelineLoteView: React.FC = () => {
@@ -1499,16 +1644,26 @@ export const PipelineLoteView: React.FC = () => {
   } = useDashboard();
 
   // Lotes desde el universo completo del FDB (endpoint operativo server-side),
-  // no del bootstrap limitado. Fuente unica que coincide con Pipeline por Pedido.
+  // no del bootstrap limitado. Fuente unica que coincide con el WIP del Ejecutivo.
   const [operationalData, setOperationalData] = useState<ErpOperationalResponse | null>(null);
+  const [operationalLoading, setOperationalLoading] = useState(backendEnabled);
+  const [operationalError, setOperationalError] = useState<string | null>(null);
   useEffect(() => {
     if (!backendEnabled) return;
     let cancelled = false;
-    const end = new Date().toISOString().slice(0, 10);
-    const start = new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const end = todayPlantDate();
+    const start = end;
+    setOperationalLoading(true);
+    setOperationalError(null);
     dashboardApi.erpOperativo(start, end)
       .then(data => { if (!cancelled) setOperationalData(data); })
-      .catch(err => console.warn('Pipeline por lote: ERP operativo fetch failed', err));
+      .catch(err => {
+        if (!cancelled) {
+          console.warn('Pipeline por lote: ERP operativo fetch failed', err);
+          setOperationalError('Pipeline por Lote');
+        }
+      })
+      .finally(() => { if (!cancelled) setOperationalLoading(false); });
     return () => { cancelled = true; };
   }, []);
   const loteBatches = operationalData?.lotePipeline ?? [];
@@ -1521,6 +1676,8 @@ export const PipelineLoteView: React.FC = () => {
   const [isTvModalOpen, setIsTvModalOpen] = useState(false);
   const [isEditFechaOpen, setIsEditFechaOpen] = useState(false);
   const [isReportDefectOpen, setIsReportDefectOpen] = useState(false);
+  const [showDetailModal, setShowDetailModal] = useState(false);
+  const [showLoteFilters, setShowLoteFilters] = useState(true);
 
   // Filter states
   const [filtroCliente, setFiltroCliente] = useState('');
@@ -1533,6 +1690,10 @@ export const PipelineLoteView: React.FC = () => {
   const [filtroFechaCompromiso, setFiltroFechaCompromiso] = useState('');
   const [filtroResponsable, setFiltroResponsable] = useState('');
   const [filtroCodigoBarras, setFiltroCodigoBarras] = useState('');
+  const [filtroInventarioLoteDesde, setFiltroInventarioLoteDesde] = useState('');
+  const [filtroInventarioLoteHasta, setFiltroInventarioLoteHasta] = useState('');
+  const [filtroInventarioFechaDesde, setFiltroInventarioFechaDesde] = useState('');
+  const [filtroInventarioFechaHasta, setFiltroInventarioFechaHasta] = useState('');
   const [scannedLots, setScannedLots] = useState<Record<string, boolean>>({});
 
   // Local override states
@@ -1559,14 +1720,9 @@ export const PipelineLoteView: React.FC = () => {
   const tenantBatches = loteBatches.filter(
     b => b.tenantId === currentTenant.id && !isArchivedBatch(b)
   );
-  const loteStages = STAGES.filter(stage => stage.id !== 'estabilizacion');
-  const normalizeLoteStage = (stage: StageId) => stage === 'estabilizacion' ? 'aduana' : stage;
+  const loteStages = STAGES;
+  const normalizeLoteStage = (stage: StageId) => stage;
   const getLoteStageName = (stage: StageId) => loteStages.find(s => s.id === normalizeLoteStage(stage))?.name || stage.replace('_', ' ');
-  const getPreviousLoteStageName = (stage: StageId) => {
-    const currentIdx = loteStages.findIndex(s => s.id === normalizeLoteStage(stage));
-    return currentIdx > 0 ? loteStages[currentIdx - 1].name : 'Sin zona previa';
-  };
-
   // Clear filters handler
   const handleLimpiarFiltros = () => {
     setFiltroCliente('');
@@ -1581,6 +1737,13 @@ export const PipelineLoteView: React.FC = () => {
     setFiltroCodigoBarras('');
   };
 
+  const handleLimpiarFiltrosInventario = () => {
+    setFiltroInventarioLoteDesde('');
+    setFiltroInventarioLoteHasta('');
+    setFiltroInventarioFechaDesde('');
+    setFiltroInventarioFechaHasta('');
+  };
+
   // Safe progress percentage per stage helper
   const getStageProgress = (stage: string) => {
     switch (stage) {
@@ -1589,7 +1752,8 @@ export const PipelineLoteView: React.FC = () => {
       case 'inyeccion': return 30;
       case 'aduana': return 60;
       case 'banda': return 80;
-      case 'embarque': return 100;
+      case 'embarque': return 90;
+      case 'facturacion': return 100;
       default: return 0;
     }
   };
@@ -1626,8 +1790,8 @@ export const PipelineLoteView: React.FC = () => {
       quantityShoes: newQuantity,
       totalPares: newQuantity,
       paresEnEtapa: newQuantity,
-      stage: 'alta_pedido',
-      etapaActual: 'alta_pedido',
+      stage: 'almacen',
+      etapaActual: 'almacen',
       operatorId: newOperator || 'S/Responsable',
       responsableActual: newOperator || 'S/Responsable',
       status: 'OPTIMO',
@@ -1648,6 +1812,7 @@ export const PipelineLoteView: React.FC = () => {
 
     const matchedBatch = tenantBatches.find(b =>
       b.codigoBarras === scannedValue ||
+      b.idLote === scannedValue ||
       b.tarjetaViajera === scannedValue ||
       b.id === scannedValue
     );
@@ -1659,7 +1824,7 @@ export const PipelineLoteView: React.FC = () => {
     setScannedLots(prev => ({ ...prev, [matchedBatch.id]: true }));
     if (nextStage) {
       moveBatchStage(matchedBatch.id, nextStage);
-      addAuditLog('PRODUCCION', 'SCAN_AUTO_ADVANCE', `Escaneo ${scannedValue} avanzó lote ${matchedBatch.id} a ${nextStage}`);
+      addAuditLog('PRODUCCION', 'SCAN_AUTO_ADVANCE', `Escaneo ${scannedValue} avanzó lote ${batchLoteDisplay(matchedBatch)} a ${nextStage}`);
     }
   };
 
@@ -1667,6 +1832,69 @@ export const PipelineLoteView: React.FC = () => {
   const uniqueClientes = Array.from(new Set(tenantBatches.map(b => b.cliente || ''))).filter(Boolean);
   const uniqueModels = Array.from(new Set(tenantBatches.map(b => b.modelo || b.modelName || ''))).filter(Boolean);
   const uniqueColors = Array.from(new Set(tenantBatches.map(b => b.color || ''))).filter(Boolean);
+  const baseDateAnchor = dateOnlyTime(new Date().toISOString()) ?? Date.now();
+
+  type LoteOperationalStatus = 'OPTIMO' | 'ALERTA' | 'CRITICO' | 'DETENIDO' | 'ENTREGADO' | 'ATRASADO';
+
+  const getBatchCommitmentDate = (batch: Batch, relOrder?: (typeof orders)[number]): string =>
+    rescheduledDates[batch.id] || batch.fechaCompromiso || relOrder?.deliveryDate || relOrder?.fechaCompromiso || '';
+
+  const getLoteOperationalStatus = (batch: Batch, commitmentDate = getBatchCommitmentDate(batch)): LoteOperationalStatus => {
+    if (isDeliveredBatch(batch)) return 'ENTREGADO';
+    if (isPastDueDateOnly(commitmentDate, baseDateAnchor)) return 'ATRASADO';
+    const status = batch.status || batch.estatus || 'OPTIMO';
+    if (status === 'DETENIDO') return 'DETENIDO';
+    if (status === 'CRITICO') return 'CRITICO';
+    if (status === 'ALERTA') return 'ALERTA';
+    return 'OPTIMO';
+  };
+
+  const getLoteStatusPresentation = (status: LoteOperationalStatus) => {
+    switch (status) {
+      case 'ENTREGADO':
+        return {
+          text: 'Entregado',
+          cardClass: 'border-emerald-700/60 bg-emerald-950/20 text-emerald-400',
+          tableClass: 'bg-emerald-950/50 text-emerald-400 border border-emerald-900',
+          modalClass: 'border-emerald-700 bg-emerald-950/20 text-emerald-400'
+        };
+      case 'ATRASADO':
+        return {
+          text: 'Atrasado',
+          cardClass: 'border-rose-700/70 bg-rose-950/25 text-rose-300',
+          tableClass: 'bg-rose-950/50 text-rose-300 border border-rose-900',
+          modalClass: 'border-rose-700 bg-rose-950/20 text-rose-300'
+        };
+      case 'DETENIDO':
+        return {
+          text: 'Detenido',
+          cardClass: 'border-slate-700 bg-slate-900/40 text-slate-400',
+          tableClass: 'bg-slate-900/50 text-slate-400 border border-slate-850',
+          modalClass: 'border-slate-700 bg-slate-900/40 text-slate-400'
+        };
+      case 'CRITICO':
+        return {
+          text: 'Crítico',
+          cardClass: 'border-rose-700/60 bg-rose-950/20 text-rose-400',
+          tableClass: 'bg-rose-950/50 text-rose-400 border border-rose-900',
+          modalClass: 'border-rose-700 bg-rose-950/20 text-rose-400'
+        };
+      case 'ALERTA':
+        return {
+          text: 'Alerta',
+          cardClass: 'border-amber-700/60 bg-amber-950/20 text-amber-500',
+          tableClass: 'bg-amber-950/50 text-amber-550 border border-amber-900',
+          modalClass: 'border-amber-700 bg-amber-950/20 text-amber-500'
+        };
+      default:
+        return {
+          text: 'En tiempo',
+          cardClass: 'border-emerald-700/60 bg-emerald-950/20 text-emerald-400',
+          tableClass: 'bg-emerald-950/50 text-emerald-400 border border-emerald-900',
+          modalClass: 'border-emerald-700 bg-emerald-950/20 text-emerald-400'
+        };
+    }
+  };
 
   // Filtering Logic
   const filteredBatches = tenantBatches.filter(b => {
@@ -1675,11 +1903,10 @@ export const PipelineLoteView: React.FC = () => {
     const clientVal = b.cliente || relOrder?.clientName || '';
     const modelVal = b.modelo || b.modelName || '';
     const opVal = b.responsableActual || b.operatorId || '';
-    const barcodeVal = b.codigoBarras || '';
-    const currentStatus = b.status || 'OPTIMO';
 
     // Apply Overrides 
-    const currentFechaCompromiso = rescheduledDates[b.id] || b.fechaCompromiso || relOrder?.deliveryDate || '';
+    const currentFechaCompromiso = getBatchCommitmentDate(b, relOrder);
+    const currentStatus = getLoteOperationalStatus(b, currentFechaCompromiso);
 
     if (filtroCliente && !clientVal.toLowerCase().includes(filtroCliente.toLowerCase())) return false;
     if (filtroOC && !ocVal.toLowerCase().includes(filtroOC.toLowerCase())) return false;
@@ -1690,37 +1917,63 @@ export const PipelineLoteView: React.FC = () => {
 
     // Estatus filter: En tiempo, Alerta, Crítico, Detenido, Embarcado
     if (filtroEstatus) {
-      if (filtroEstatus === 'En tiempo' && (currentStatus !== 'OPTIMO' || isDeliveredBatch(b))) return false;
+      if (filtroEstatus === 'En tiempo' && currentStatus !== 'OPTIMO') return false;
+      if (filtroEstatus === 'Atrasado' && currentStatus !== 'ATRASADO') return false;
       if (filtroEstatus === 'Alerta' && currentStatus !== 'ALERTA') return false;
       if (filtroEstatus === 'Crítico' && currentStatus !== 'CRITICO') return false;
       if (filtroEstatus === 'Detenido' && currentStatus !== 'DETENIDO') return false;
-      if (filtroEstatus === 'Entregado' && !isDeliveredBatch(b)) return false;
+      if (filtroEstatus === 'Entregado' && currentStatus !== 'ENTREGADO') return false;
     }
 
     if (filtroFechaCompromiso && !currentFechaCompromiso.includes(filtroFechaCompromiso)) return false;
     if (filtroResponsable && !opVal.toLowerCase().includes(filtroResponsable.toLowerCase())) return false;
-    if (filtroCodigoBarras && !barcodeVal.includes(filtroCodigoBarras)) return false;
+    if (filtroCodigoBarras) {
+      const searchId = filtroCodigoBarras.trim();
+      const searchable = [b.id, b.idLote, b.tarjetaViajera, b.codigoBarras].filter(Boolean).join(' ');
+      if (!searchable.includes(searchId)) return false;
+    }
 
     return true;
   });
 
+  const lotNumberForInventory = (batch: Batch): number | null => {
+    if (typeof batch.lote === 'number' && Number.isFinite(batch.lote)) return batch.lote;
+    const raw = batch.idLote || batch.id || '';
+    const matches = String(raw).match(/\d+/g);
+    if (!matches?.length) return null;
+    const value = Number(matches[matches.length - 1]);
+    return Number.isFinite(value) ? value : null;
+  };
+
+  const inventoryReportBatches = filteredBatches.filter(b => {
+    const lotNumber = lotNumberForInventory(b);
+    const desde = filtroInventarioLoteDesde ? Number(filtroInventarioLoteDesde) : null;
+    const hasta = filtroInventarioLoteHasta ? Number(filtroInventarioLoteHasta) : null;
+    const fechaAlta = (b.fechaAlta || '').slice(0, 10);
+    if (desde !== null && (!Number.isFinite(desde) || lotNumber === null || lotNumber < desde)) return false;
+    if (hasta !== null && (!Number.isFinite(hasta) || lotNumber === null || lotNumber > hasta)) return false;
+    if (filtroInventarioFechaDesde && (!fechaAlta || fechaAlta < filtroInventarioFechaDesde)) return false;
+    if (filtroInventarioFechaHasta && (!fechaAlta || fechaAlta > filtroInventarioFechaHasta)) return false;
+    return true;
+  });
+
   // KPI Calculations responsive to filters
-  const lotesActivos = filteredBatches.filter(b => !isDeliveredBatch(b)).length;
-  const paresActivos = filteredBatches.filter(b => !isDeliveredBatch(b)).reduce((acc, b) => acc + getBatchPairs(b), 0);
-  const baseDateAnchor = dateOnlyTime(new Date().toISOString()) ?? Date.now();
+  const floorBatches = filteredBatches.filter(b => ['alta_pedido','almacen','inyeccion','estabilizacion','aduana','banda'].includes(getBatchStageId(b)));
+  const lotesActivos = floorBatches.length;
+  const paresActivos = floorBatches.reduce((acc, b) => acc + getBatchPairs(b), 0);
   const lotesVencidos = filteredBatches.filter(b => {
-    return isPastDueDateOnly(b.fechaCompromiso, baseDateAnchor) && !isDeliveredBatch(b);
+    return getLoteOperationalStatus(b) === 'ATRASADO';
   }).length;
   const paresVencidos = filteredBatches
     .filter(b => {
-      return isPastDueDateOnly(b.fechaCompromiso, baseDateAnchor) && !isDeliveredBatch(b);
+      return getLoteOperationalStatus(b) === 'ATRASADO';
     })
     .reduce((acc, b) => acc + (b.totalPares || b.quantityShoes || 0), 0);
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const lotesEmbarcadosHoy = filteredBatches.filter(b => isDeliveredBatch(b) && (b.lastUpdate || b.ultimoEscaneo || '').startsWith(todayIso)).length;
+  const todayIso = dateInPlantTz(new Date());
+  const lotesFacturadosHoy = (operationalData?.productionHourly ?? []).filter(row => row.area === 'EMBARQUE' && row.fecha === todayIso).length;
 
   // Bottleneck Stage calculation
-  const stageStatsMap = loteStages.filter(s => s.id !== 'embarque').map(st => {
+  const stageStatsMap = loteStages.filter(s => s.id !== 'embarque' && s.id !== 'facturacion').map(st => {
     const stBatches = filteredBatches.filter(b => normalizeLoteStage(getBatchStageId(b)) === st.id);
     const avgDuration = stBatches.length > 0
       ? stBatches.reduce((acc, b) => acc + (b.tiempoEnEtapaMinutos || 0), 0) / stBatches.length
@@ -1730,9 +1983,15 @@ export const PipelineLoteView: React.FC = () => {
   const maxStageDuration = stageStatsMap.reduce((max, cur) => cur.score > max.score ? cur : max, { id: '', name: 'Ninguno', avgDuration: 0, count: 0, score: 0 });
   const bottleneckActual = maxStageDuration.score > 0 ? maxStageDuration.name : 'Ninguno';
 
-  // Automatically select first filtered batch as default
-  const defaultSelectedBatch = filteredBatches[0] || null;
-  const selectedBatch = filteredBatches.find(b => b.id === selectedBatchId) || defaultSelectedBatch;
+  const selectedBatch = selectedBatchId ? filteredBatches.find(b => b.id === selectedBatchId) || null : null;
+  const selectedBatchStatusPresentation = selectedBatch
+    ? getLoteStatusPresentation(getLoteOperationalStatus(selectedBatch))
+    : null;
+
+  const handleCloseBatchPanel = () => {
+    setShowDetailModal(false);
+    setSelectedBatchId(null);
+  };
 
   // Set initial dates/observations when selected batch shifts
   useEffect(() => {
@@ -1755,7 +2014,7 @@ export const PipelineLoteView: React.FC = () => {
     addAuditLog(
       'PRODUCCION',
       'BATCH_RESCHEDULED',
-      `Fecha de compromiso para Lote ${selectedBatch.id} reprogramada a ${editFechaTemp}`
+      `Fecha de compromiso para Lote ${batchLoteDisplay(selectedBatch)} reprogramada a ${editFechaTemp}`
     );
 
     setIsEditFechaOpen(false);
@@ -1773,7 +2032,7 @@ export const PipelineLoteView: React.FC = () => {
     addAuditLog(
       'PRODUCCION',
       'BATCH_OBSERVATIONS_UPDATED',
-      `Observaciones actualizadas para Lote ${selectedBatch.id}: ${obsTemp.substring(0, 30)}...`
+      `Observaciones actualizadas para Lote ${batchLoteDisplay(selectedBatch)}: ${obsTemp.substring(0, 30)}...`
     );
   };
 
@@ -1826,9 +2085,9 @@ export const PipelineLoteView: React.FC = () => {
     addAuditLog(
       'PRODUCCION',
       'PRINT_BATCH_TRAVEL_CARD',
-      `Generado e impreso de Tarjeta Viajera PDF para Lote ${selectedBatch?.id} con código QR integrado.`
+      `Generado e impreso de Tarjeta Viajera PDF para Lote ${selectedBatch ? batchLoteDisplay(selectedBatch) : 'N/A'} con código QR integrado.`
     );
-    alert(`🖨️ Señal de Impresión Enviada: Generando documento de control industrial de alta densidad con QR e ID folio: ${selectedBatch?.tarjetaViajera || 'N/A'}`);
+    alert(`🖨️ Señal de Impresión Enviada: Generando documento de control industrial de alta densidad con QR e ID folio: ${selectedBatch ? batchLoteDisplay(selectedBatch) : 'N/A'}`);
   };
 
   // Saturation indicator calculator helper
@@ -1838,49 +2097,37 @@ export const PipelineLoteView: React.FC = () => {
     return { text: 'Óptimo', bg: 'bg-emerald-900/60 border-emerald-800 text-emerald-400' };
   };
 
+  if (backendEnabled && operationalLoading && !operationalData) {
+    return <ModuleLoadingState label="Pipeline por Lote" />;
+  }
+
+  if (backendEnabled && operationalError && !operationalData) {
+    return <ModuleDataErrorState label={operationalError} />;
+  }
+
   return (
     <div className="space-y-6">
 
-      {/* HEADER SECTION */}
-      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-cyan-500 uppercase tracking-widest font-black block mb-1">
-            MÓDULO DE SEGUIMIENTO INDUSTRIAL
-          </span>
-          <h2 className="text-xl font-bold font-sans text-slate-100 uppercase tracking-tight leading-none mb-1.5 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-cyan-500 animate-pulse inline-block"></span>
-            Pipeline de Lotes en Tiempo Real
-          </h2>
-          <p className="text-xs text-slate-400">
-            Localización de lotes de inyección de EVA, tiempos de permanencia, saturación de estaciones de trabajo y embarque.
-          </p>
-        </div>
-        
-        <div className="flex gap-2">
-          <button 
-            onClick={() => setIsModalOpen(true)}
-            className="flex items-center gap-1.5 px-4 py-2 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 rounded-lg text-xs text-slate-950 font-bold shadow-lg shadow-cyan-900/35 cursor-pointer transform active:scale-95 transition"
-          >
-            <PlusCircle className="w-4 h-4" />
+      {/* FILTROS SUPERIORES BANNER */}
+      <CompactFilterPanel
+        id="pipeline-lote-filters"
+        expanded={showLoteFilters}
+        onToggle={() => setShowLoteFilters(value => !value)}
+        onClear={handleLimpiarFiltros}
+        summary={filterSummary([filtroCliente, filtroOC, filtroLote, filtroModelo, filtroColor, filtroEtapa, filtroEstatus, filtroFechaCompromiso, filtroResponsable, filtroCodigoBarras], 'Todos los lotes')}
+        clearLabel="Restablecer filtros"
+        actions={
+          <button type="button" onClick={() => setIsModalOpen(true)} className="flex h-7 shrink-0 items-center gap-1 rounded border border-cyan-700 bg-cyan-600 px-2 text-[10px] font-semibold text-white hover:bg-cyan-700">
+            <PlusCircle className="h-3.5 w-3.5" />
             Lanzar Nuevo Lote EVA
           </button>
-        </div>
-      </div>
-
-      {/* FILTROS SUPERIORES BANNER */}
-      <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-4">
-        <div className="flex items-center gap-1.5 border-b border-slate-900 pb-3">
-          <Filter className="w-4 h-4 text-cyan-400" />
-          <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider">
-            Consola de Filtrado Avanzado y Código de Barras
-          </h3>
-        </div>
-
+        }
+      >
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
           {/* Barcode Search */}
           <div className="space-y-1 col-span-1 sm:col-span-2">
             <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-400 block">
-              Escanear / Buscar Código de Barras
+              Escanear / Buscar ID Lote
             </label>
             <div className="relative">
               <span className="absolute inset-y-0 left-0 flex items-center pl-3">
@@ -1888,7 +2135,7 @@ export const PipelineLoteView: React.FC = () => {
               </span>
               <input 
                 type="text"
-                placeholder="Escribe o escanea código (Ej: 7500123...)"
+                placeholder="Escribe o escanea ID lote"
                 value={filtroCodigoBarras}
                 onChange={(e) => handleScannerInput(e.target.value)}
                 className="w-full bg-slate-900 border border-slate-800 rounded-lg pl-9 pr-3 py-1.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-cyan-500"
@@ -2004,6 +2251,7 @@ export const PipelineLoteView: React.FC = () => {
             >
               <option value="">-- Todos --</option>
               <option value="En tiempo">🟢 En tiempo</option>
+              <option value="Atrasado">🔴 Atrasado</option>
               <option value="Alerta">🟡 Alerta</option>
               <option value="Crítico">🔴 Crítico</option>
               <option value="Detenido">⚪ Detenido</option>
@@ -2039,16 +2287,7 @@ export const PipelineLoteView: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex justify-end pt-2">
-          <button
-            onClick={handleLimpiarFiltros}
-            className="flex items-center gap-1 px-3 py-1.5 bg-slate-900 hover:bg-slate-850 text-slate-400 hover:text-white rounded-lg text-xs font-mono transition border border-slate-800 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Limpiar Filtros
-          </button>
-        </div>
-      </div>
+      </CompactFilterPanel>
 
       {/* KPI CARDS SUPERIORES */}
       <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
@@ -2069,7 +2308,7 @@ export const PipelineLoteView: React.FC = () => {
           <div className="text-2xl font-black font-mono text-cyan-400">
             {paresActivos.toLocaleString('es-MX')}
           </div>
-          <span className="text-[9px] font-mono text-slate-450 block">Suelas cargadas</span>
+          <span className="text-[9px] font-mono text-slate-450 block">Existencias actuales en piso</span>
         </div>
 
         <div className="p-4 bg-rose-950/10 border border-rose-950/40 rounded-xl space-y-1.5 shadow-md">
@@ -2094,12 +2333,12 @@ export const PipelineLoteView: React.FC = () => {
 
         <div className="p-4 bg-slate-950/80 border border-slate-900/60 rounded-xl space-y-1.5 shadow-md">
           <span className="text-[10px] font-mono font-bold text-slate-500 uppercase tracking-widest block">
-            Entregados Hoy
+            Salidas Embarque Hoy
           </span>
           <div className="text-2xl font-black font-mono text-emerald-400">
-            {lotesEmbarcadosHoy}
+            {lotesFacturadosHoy}
           </div>
-          <span className="text-[9px] font-mono text-slate-450 block">Llegaron a embarque hoy</span>
+          <span className="text-[9px] font-mono text-slate-450 block">Tarjetas con salida escaneada</span>
         </div>
 
         <div className="p-4 bg-amber-950/15 border border-amber-950/40 rounded-xl space-y-1.5 shadow-md col-span-2 sm:col-span-1">
@@ -2113,11 +2352,11 @@ export const PipelineLoteView: React.FC = () => {
         </div>
       </div>
 
-      {/* SECCIÓN PRINCIPAL: KANBAN BOARD + DETALLE LATERAL */}
-      <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
-        
-        {/* KANBAN BOARD (COLUMNS 1 TO 7) */}
-        <div className="xl:col-span-3 space-y-3">
+      {/* SECCIÓN PRINCIPAL: KANBAN BOARD + PANEL LATERAL */}
+      <div className={`grid grid-cols-1 gap-6 items-start ${showDetailModal && selectedBatch ? 'xl:grid-cols-[minmax(0,1fr)_420px]' : ''}`}>
+
+        {/* KANBAN BOARD */}
+        <div className="space-y-3 min-w-0">
           
           <div className="flex gap-4 overflow-x-auto pb-4 scrollbar-thin snap-x">
             {loteStages.map(stage => {
@@ -2144,7 +2383,8 @@ export const PipelineLoteView: React.FC = () => {
                           stage.id === 'almacen' ? 'bg-slate-400' :
                           stage.id === 'inyeccion' ? 'bg-amber-500' :
                           stage.id === 'aduana' ? 'bg-rose-500' :
-                          stage.id === 'banda' ? 'bg-indigo-500' : 'bg-emerald-500'
+                          stage.id === 'banda' ? 'bg-indigo-500' :
+                          stage.id === 'facturacion' ? 'bg-teal-500' : 'bg-emerald-500'
                         }`}></span>
                         <h4 className="text-xs font-bold font-mono text-slate-200 uppercase tracking-wider truncate max-w-[170px]">
                           {stage.name}
@@ -2171,46 +2411,30 @@ export const PipelineLoteView: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* List of Batch Cards inside stage */}
-                  <div className="flex-1 overflow-y-auto space-y-3 pr-1 py-1 scrollbar-thin">
+                  <PaginatedStageCards batches={colBatches} stageName={stage.name} resetKey={JSON.stringify([currentTenant.id, filtroCliente, filtroOC, filtroLote, filtroModelo, filtroColor, filtroEtapa, filtroEstatus, filtroFechaCompromiso, filtroResponsable, filtroCodigoBarras])}>
+                    {visibleColBatches => <>
                     {colBatches.length === 0 ? (
                       <div className="h-32 border border-dashed border-slate-900 rounded-xl flex flex-col items-center justify-center text-center p-4 bg-slate-900/10">
                         <Layers className="w-5 h-5 text-slate-755 mb-1" />
                         <span className="text-[9px] font-mono text-slate-500 uppercase tracking-widest">Sin lotes activos</span>
                       </div>
                     ) : (
-                      colBatches.map(b => {
+                      <>
+                      {visibleColBatches.map(b => {
                         const isSelected = selectedBatch?.id === b.id;
                         const timeInEstacion = formatEtapaTime(b.tiempoEnEtapaMinutos);
 
                         // Overrides lookup
                         const computedFechaCompromiso = rescheduledDates[b.id] || b.fechaCompromiso?.split('T')[0] || '—';
-
-                        // Estatus colors mapping
-                        let statusColorClasses = "border-emerald-700/60 bg-emerald-950/20 text-emerald-400";
-                        let statusText = "En tiempo";
-
-                        if (isDeliveredBatch(b)) {
-                          statusColorClasses = "border-emerald-700/60 bg-emerald-950/20 text-emerald-400";
-                          statusText = "Entregado";
-                        } else if (b.status === 'DETENIDO') {
-                          statusColorClasses = "border-slate-700 bg-slate-900/40 text-slate-400";
-                          statusText = "Detenido";
-                        } else if (b.status === 'CRITICO') {
-                          statusColorClasses = "border-rose-700/60 bg-rose-950/20 text-rose-400";
-                          statusText = "Crítico";
-                        } else if (b.status === 'ALERTA') {
-                          statusColorClasses = "border-amber-700/60 bg-amber-950/20 text-amber-500";
-                          statusText = "Alerta";
-                        }
+                        const statusPresentation = getLoteStatusPresentation(getLoteOperationalStatus(b, computedFechaCompromiso));
 
                         return (
                           <div
                             key={b.id}
-                            onClick={() => setSelectedBatchId(b.id)}
+                            onClick={() => { setSelectedBatchId(b.id); setShowDetailModal(true); }}
                             className={`p-3 rounded-xl border transition-all duration-200 relative cursor-pointer select-none space-y-2.5 ${
-                              isSelected 
-                                ? 'bg-slate-900 border-cyan-500/80 shadow-md shadow-cyan-950/40 ring-1 ring-cyan-500/40' 
+                              isSelected
+                                ? 'bg-slate-900 border-cyan-500/80 shadow-md shadow-cyan-950/40 ring-1 ring-cyan-500/40'
                                 : 'bg-slate-900/50 border-slate-900 hover:border-slate-800 hover:bg-slate-900/70'
                             }`}
                           >
@@ -2218,10 +2442,10 @@ export const PipelineLoteView: React.FC = () => {
                             <div className="flex justify-between items-start">
                               <div className="space-y-0.5">
                                 <span className="text-[9px] text-slate-500 font-mono block leading-none">ID LOTE</span>
-                                <h5 className="text-xs font-mono font-bold text-slate-200">{b.id}</h5>
+                                <h5 className="text-xs font-mono font-bold text-slate-200">{batchLoteDisplay(b)}</h5>
                               </div>
-                              <span className={`text-[9px] px-1.5 py-0.5 border rounded-md font-mono font-bold uppercase ${statusColorClasses}`}>
-                                {statusText}
+                              <span className={`text-[9px] px-1.5 py-0.5 border rounded-md font-mono font-bold uppercase ${statusPresentation.cardClass}`}>
+                                {statusPresentation.text}
                               </span>
                             </div>
 
@@ -2238,7 +2462,7 @@ export const PipelineLoteView: React.FC = () => {
                                 </div>
                                 <div>
                                   <span className="text-slate-500 block text-[8px] uppercase">Color / Talla</span>
-                                  <span className="truncate block max-w-[100px] text-slate-200">{b.color} #{b.size}</span>
+                                  <span className="truncate block max-w-[100px] text-slate-200">{(b as any).colorNombre || (b as any).color_nombre || b.color || 'N/D'} #{b.size}</span>
                                 </div>
                               </div>
                             </div>
@@ -2257,9 +2481,11 @@ export const PipelineLoteView: React.FC = () => {
 
                           </div>
                         );
-                      })
+                      })}
+                      </>
                     )}
-                  </div>
+                    </>}
+                  </PaginatedStageCards>
 
                 </div>
               );
@@ -2268,10 +2494,20 @@ export const PipelineLoteView: React.FC = () => {
 
         </div>
 
-        {/* DETALLE LATERAL DERECHO (CLIENT SIDE SELECTED PANEL) */}
-        <div className="xl:col-span-1">
+        {/* DETAIL SIDE PANEL */}
+        {showDetailModal && selectedBatch && (
+          <aside className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-5 w-full xl:w-[420px] max-h-[calc(100vh-7rem)] overflow-y-auto sticky top-4">
+              <div className="flex justify-end border-b border-slate-900 pb-3">
+                <button
+                  onClick={handleCloseBatchPanel}
+                  aria-label="Cerrar panel de diagnóstico"
+                  className="h-7 w-7 flex items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-500 hover:text-slate-200 hover:border-slate-700 transition"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
           {selectedBatch ? (
-            <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-5 sticky top-6">
+            <div className="space-y-5">
               
               {/* Header Title Panel */}
               <div className="border-b border-slate-900 pb-3">
@@ -2280,18 +2516,16 @@ export const PipelineLoteView: React.FC = () => {
                 </span>
                 <div className="flex justify-between items-center mt-0.5">
                   <h3 className="text-base font-bold font-mono text-slate-100 uppercase">
-                    {selectedBatch.id}
+                    {batchLoteDisplay(selectedBatch)}
                   </h3>
-                  <span className={`text-[10px] px-2 py-0.5 border rounded-full font-mono font-bold ${
-                    selectedBatch.status === 'OPTIMO' ? 'border-emerald-700 bg-emerald-950/20 text-emerald-400' :
-                    selectedBatch.status === 'ALERTA' ? 'border-amber-700 bg-amber-950/20 text-amber-500' :
-                    selectedBatch.status === 'CRITICO' ? 'border-rose-700 bg-rose-950/20 text-rose-400' : 'border-slate-700 bg-slate-900/40 text-slate-400'
+                  <span className={`text-[10px] px-2 py-0.5 border rounded-full font-mono font-bold uppercase ${
+                    selectedBatchStatusPresentation?.modalClass ?? 'border-slate-700 bg-slate-900/40 text-slate-400'
                   }`}>
-                    {selectedBatch.status}
+                    {selectedBatchStatusPresentation?.text ?? selectedBatch.status}
                   </span>
                 </div>
                 <p className="text-[10px] text-slate-500 font-mono mt-1">
-                  Código Barras: {selectedBatch.codigoBarras || '750012300401'}
+                  ID Lote: {batchLoteDisplay(selectedBatch)}
                 </p>
               </div>
 
@@ -2335,12 +2569,24 @@ export const PipelineLoteView: React.FC = () => {
                         <span className="font-bold text-slate-200">{selectedBatch.color}</span>
                       </div>
                       <div>
-                        <span className="text-slate-500 block leading-none">Talla Punto Calzado:</span>
-                        <span className="font-mono text-cyan-400 font-bold">#{selectedBatch.size} MX</span>
+                        <span className="text-slate-500 block leading-none">Corrida:</span>
+                        <span className="font-mono text-cyan-400 font-bold">{selectedBatch.corrida || 'N/D'}</span>
                       </div>
                       <div>
                         <span className="text-slate-500 block leading-none">Rel. Expansión Soplado:</span>
                         <span className="font-mono text-slate-300 font-bold">{selectedBatchModelDetails?.expansionFactor ? `x${selectedBatchModelDetails.expansionFactor}` : 'Pendiente OCR'}</span>
+                      </div>
+                    </div>
+
+                    <div className="border-t border-slate-900 pt-2">
+                      <span className="text-slate-500 uppercase font-bold text-[8px] tracking-wider block mb-1">Pares reales por punto:</span>
+                      <div className="grid grid-cols-3 gap-1">
+                        {Object.entries(selectedBatch.paresPorTalla || {}).length > 0 ? Object.entries(selectedBatch.paresPorTalla || {}).map(([talla, pares]) => (
+                          <div key={talla} className="flex justify-between bg-slate-950/60 rounded px-1.5 py-1 font-mono text-[9px]">
+                            <span className="text-slate-500">P{talla}</span>
+                            <strong className="text-cyan-300">{pares}</strong>
+                          </div>
+                        )) : <span className="col-span-3 text-[9px] text-slate-600">Sin desglose FDB</span>}
                       </div>
                     </div>
 
@@ -2503,13 +2749,9 @@ export const PipelineLoteView: React.FC = () => {
               </div>
 
             </div>
-          ) : (
-            <div className="bg-slate-950 border border-slate-900 rounded-xl p-6 text-center text-slate-500">
-              <Layers className="w-8 h-8 mx-auto text-slate-700 mb-2" />
-              <p className="text-xs font-mono">Selecciona un lote del Kanban para visualizar su desglose operativo.</p>
-            </div>
-          )}
-        </div>
+          ) : null}
+          </aside>
+        )}
 
       </div>
 
@@ -2519,7 +2761,7 @@ export const PipelineLoteView: React.FC = () => {
           <div className="flex items-center gap-1.5">
             <Building className="w-4 h-4 text-cyan-400" />
             <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-widest">
-              Reporte de Inventario de Lotes en Planta ({filteredBatches.length} lotes)
+              Reporte de Inventario de Lotes en Planta ({inventoryReportBatches.length} lotes)
             </h3>
           </div>
           <span className="text-[9px] font-mono text-slate-500 bg-slate-900/60 border border-slate-800 px-2 py-1 rounded">
@@ -2527,18 +2769,66 @@ export const PipelineLoteView: React.FC = () => {
           </span>
         </div>
 
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 bg-slate-900/30 border border-slate-900 rounded-lg p-3">
+          <div className="space-y-1">
+            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Lote desde</label>
+            <input
+              type="number"
+              value={filtroInventarioLoteDesde}
+              onChange={(e) => setFiltroInventarioLoteDesde(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-800 rounded p-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-500 font-mono"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Lote hasta</label>
+            <input
+              type="number"
+              value={filtroInventarioLoteHasta}
+              onChange={(e) => setFiltroInventarioLoteHasta(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-800 rounded p-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-500 font-mono"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Fecha alta desde</label>
+            <input
+              type="date"
+              value={filtroInventarioFechaDesde}
+              onChange={(e) => setFiltroInventarioFechaDesde(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-800 rounded p-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-500 font-mono"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Fecha alta hasta</label>
+            <input
+              type="date"
+              value={filtroInventarioFechaHasta}
+              onChange={(e) => setFiltroInventarioFechaHasta(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-800 rounded p-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-500 font-mono"
+            />
+          </div>
+          <div className="flex items-end">
+            <button
+              onClick={handleLimpiarFiltrosInventario}
+              className="w-full flex justify-center items-center gap-1 px-3 py-1.5 bg-slate-950 hover:bg-slate-850 text-slate-400 hover:text-white rounded text-xs font-mono transition border border-slate-800 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Limpiar
+            </button>
+          </div>
+        </div>
+
         <div className="overflow-x-auto">
+          <PaginatedTable<(typeof inventoryReportBatches)[number]> data={inventoryReportBatches} pageSize={LOTE_PAGE_SIZE} resetKey={JSON.stringify([currentTenant.id, filtroCliente, filtroOC, filtroLote, filtroModelo, filtroColor, filtroEtapa, filtroEstatus, filtroFechaCompromiso, filtroResponsable, filtroCodigoBarras, filtroInventarioLoteDesde, filtroInventarioLoteHasta, filtroInventarioFechaDesde, filtroInventarioFechaHasta])}>
+            {pageRows => (
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-slate-900 text-[10px] text-slate-505 uppercase font-mono tracking-wider font-extrabold bg-slate-900/40">
                 <th className="p-3">Cliente</th>
                 <th className="p-3">OC</th>
                 <th className="p-3">Lote ID</th>
-                <th className="p-3">Tarjeta Viajera</th>
                 <th className="p-3">Modelo</th>
                 <th className="p-3">Color</th>
                 <th className="p-3 text-right">Total Pares</th>
-                <th className="p-3">Zona Previa</th>
                 <th className="p-3 bg-slate-900/20">Zona Actual</th>
                 <th className="p-3 text-right">Pares en Etapa</th>
                 <th className="p-3">Tiempo Etapa</th>
@@ -2548,61 +2838,43 @@ export const PipelineLoteView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-900 font-mono text-[11px] text-slate-300">
-              {filteredBatches.length === 0 ? (
+              {inventoryReportBatches.length === 0 ? (
                 <tr>
-                  <td colSpan={14} className="p-8 text-center text-slate-600 bg-slate-950/50">
+                  <td colSpan={12} className="p-8 text-center text-slate-600 bg-slate-950/50">
                     Ningún registro coincide con los filtros especificados en la barra superior.
                   </td>
                 </tr>
               ) : (
-                filteredBatches.map(b => {
+                pageRows.map(b => {
                   const relOrder = orders.find(o => o.id === b.orderId);
                   const displayOC = b.oc || relOrder?.oc || 'S/O';
                   const displayClient = b.cliente || relOrder?.clientName || 'S/C';
                   const displayModel = b.modelo || b.modelName || 'S/Modelo';
                   const displayFecha = rescheduledDates[b.id] || b.fechaCompromiso?.split('T')[0] || '—';
-                  const currentStatus = b.status || 'OPTIMO';
-
-                  let statusText = "En tiempo";
-                  let statClass = "bg-emerald-950/50 text-emerald-400 border border-emerald-900";
+                  const statusPresentation = getLoteStatusPresentation(getLoteOperationalStatus(b, displayFecha));
                   const batchStage = getBatchStageId(b);
-                  if (isDeliveredBatch(b)) {
-                    statusText = "Entregado";
-                    statClass = "bg-emerald-950/50 text-emerald-400 border border-emerald-900";
-                  } else if (currentStatus === 'DETENIDO') {
-                    statusText = "Detenido";
-                    statClass = "bg-slate-900/50 text-slate-400 border border-slate-850";
-                  } else if (currentStatus === 'CRITICO') {
-                    statusText = "Crítico";
-                    statClass = "bg-rose-950/50 text-rose-400 border border-rose-900";
-                  } else if (currentStatus === 'ALERTA') {
-                    statusText = "Alerta";
-                    statClass = "bg-amber-950/50 text-amber-550 border border-amber-900";
-                  }
 
                   return (
-                    <tr 
-                      key={b.id} 
-                      onClick={() => setSelectedBatchId(b.id)}
+                    <tr
+                      key={b.id}
+                      onClick={() => { setSelectedBatchId(b.id); setShowDetailModal(true); }}
                       className={`hover:bg-slate-900/40 transition cursor-pointer ${
                         selectedBatch?.id === b.id ? 'bg-slate-900/20' : ''
                       }`}
                     >
                       <td className="p-3 truncate max-w-[120px] font-sans font-medium text-slate-200">{displayClient}</td>
                       <td className="p-3 text-slate-300 font-bold">{displayOC}</td>
-                      <td className="p-3 text-cyan-400 font-bold">{b.id}</td>
-                      <td className="p-3 text-slate-500">{b.tarjetaViajera || `TV-${b.id}`}</td>
+                      <td className="p-3 text-cyan-400 font-bold">{batchLoteDisplay(b)}</td>
                       <td className="p-3 text-slate-200">{displayModel}</td>
                       <td className="p-3 text-slate-300">{b.color}</td>
                       <td className="p-3 text-right font-bold">{getBatchPairs(b).toLocaleString('es-MX')}</td>
-                      <td className="p-3 text-slate-500 uppercase font-bold text-[9px]">{getPreviousLoteStageName(batchStage)}</td>
                       <td className="p-3 bg-slate-900/20 text-slate-300 uppercase font-bold text-[9px]">{getLoteStageName(batchStage)}</td>
                       <td className="p-3 text-right font-medium">{(b.paresEnEtapa || getBatchPairs(b)).toLocaleString('es-MX')}</td>
                       <td className="p-3 text-slate-400">{formatEtapaTime(b.tiempoEnEtapaMinutos)}</td>
                       <td className="p-3 text-slate-400">{displayFecha}</td>
                       <td className="p-3 text-center">
-                        <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase inline-block ${statClass}`}>
-                          {statusText}
+                        <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase inline-block ${statusPresentation.tableClass}`}>
+                          {statusPresentation.text}
                         </span>
                       </td>
                       <td className="p-3 truncate max-w-[110px] text-slate-500">{b.responsableActual || b.operatorId}</td>
@@ -2612,6 +2884,8 @@ export const PipelineLoteView: React.FC = () => {
               )}
             </tbody>
           </table>
+            )}
+          </PaginatedTable>
         </div>
       </div>
 
@@ -2770,7 +3044,7 @@ export const PipelineLoteView: React.FC = () => {
                   ))}
                 </div>
                 <span className="text-[10px] text-slate-900 font-bold tracking-widest">
-                  *{selectedBatch.codigoBarras || '750012300401'}*
+                  *{selectedBatch.idLote || selectedBatch.id}*
                 </span>
                 <span className="text-[8px] text-slate-400 uppercase tracking-tighter">ID: {selectedBatch.id} - FOLIO RECEPTOR INFRA</span>
               </div>
@@ -2779,7 +3053,7 @@ export const PipelineLoteView: React.FC = () => {
               <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 text-[10px] border-b border-dashed border-slate-900 pb-3">
                 <div>
                   <span className="text-slate-500 block">LOTE ID:</span>
-                  <span className="font-bold text-slate-200">{selectedBatch.id}</span>
+                  <span className="font-bold text-slate-200">{batchLoteDisplay(selectedBatch)}</span>
                 </div>
                 <div>
                   <span className="text-slate-500 block font-sans">TARJETA VIAJERA:</span>
@@ -2878,7 +3152,7 @@ export const PipelineLoteView: React.FC = () => {
 
             <form onSubmit={handleUpdateFechaCompromiso} className="space-y-3.5 text-xs">
               <div className="space-y-1">
-                <span className="text-slate-500 block font-mono">Lote: {selectedBatch.id}</span>
+                <span className="text-slate-500 block font-mono">Lote: {batchLoteDisplay(selectedBatch)}</span>
                 <span className="text-slate-500 block font-mono">Cliente: {selectedBatch.cliente || 'S/Cliente'}</span>
               </div>
 
@@ -2930,7 +3204,7 @@ export const PipelineLoteView: React.FC = () => {
 
             <form onSubmit={handleRegisterDefect} className="space-y-3.5 text-xs">
               <div className="space-y-1">
-                <span className="text-slate-500 block font-mono">Lote Folio: {selectedBatch.id}</span>
+                <span className="text-slate-500 block font-mono">Lote Folio: {batchLoteDisplay(selectedBatch)}</span>
                 <span className="text-slate-500 block font-mono">Modelo: {selectedBatch.modelo || selectedBatch.modelName}</span>
               </div>
 
@@ -3090,7 +3364,7 @@ const D3OrderGauge: React.FC<{ progress: number }> = ({ progress }) => {
 };
 
 // Horizontal stage D3 bar chart
-const D3OrderTimeline: React.FC<{ stagesData: { name: string; value: number; color: string }[] }> = ({ stagesData }) => {
+  const D3OrderTimeline: React.FC<{ stagesData: { name: string; value: number; color: string }[] }> = ({ stagesData }) => {
   const containerRef = React.useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -3155,12 +3429,12 @@ const D3OrderTimeline: React.FC<{ stagesData: { name: string; value: number; col
     svg.selectAll('.tick text')
       .style('font-family', 'sans-serif')
       .style('font-size', '8px')
-      .style('fill', '#64748b');
+      .style('fill', '#475569');
 
   }, [stagesData]);
 
   return (
-    <div ref={containerRef} className="w-full bg-slate-900/40 p-1.5 border border-slate-900 rounded-lg">
+    <div ref={containerRef} className="w-full bg-white p-1.5 border border-slate-200 rounded-lg">
     </div>
   );
 };
@@ -3168,10 +3442,12 @@ const D3OrderTimeline: React.FC<{ stagesData: { name: string; value: number; col
 export const PipelinePedidoView: React.FC = () => {
   const { orders, batches, defects, currentTenant, exchangeRate, addAuditLog } = useDashboard();
 
-  // Selected Order State (Default to the very first matching)
+  // Selected Order State
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [showOrderPanel, setShowOrderPanel] = useState(false);
 
   // Top Filter States
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [filtroCliente, setFiltroCliente] = useState('');
   const [filtroOC, setFiltroOC] = useState('');
   const [filtroPedido, setFiltroPedido] = useState('');
@@ -3183,15 +3459,24 @@ export const PipelinePedidoView: React.FC = () => {
   const [filtroRiesgo, setFiltroRiesgo] = useState('');
   const [filtroEtapaDominante, setFiltroEtapaDominante] = useState('');
   const [operationalData, setOperationalData] = useState<ErpOperationalResponse | null>(null);
+  const [operationalLoading, setOperationalLoading] = useState(backendEnabled);
+  const [operationalError, setOperationalError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!backendEnabled) return;
     let cancelled = false;
-    const end = new Date();
-    const start = new Date(end.getTime() - 365 * 24 * 3600 * 1000);
-    dashboardApi.erpOperativo(start.toISOString().slice(0, 10), end.toISOString().slice(0, 10))
+    const today = todayPlantDate();
+    setOperationalLoading(true);
+    setOperationalError(null);
+    dashboardApi.erpOperativo(today, today)
       .then(data => { if (!cancelled) setOperationalData(data); })
-      .catch(err => console.warn('Pipeline pedido: ERP operativo fetch failed', err));
+      .catch(err => {
+        if (!cancelled) {
+          console.warn('Pipeline pedido: ERP operativo fetch failed', err);
+          setOperationalError('Pipeline por Pedido');
+        }
+      })
+      .finally(() => { if (!cancelled) setOperationalLoading(false); });
     return () => { cancelled = true; };
   }, []);
 
@@ -3203,7 +3488,8 @@ export const PipelinePedidoView: React.FC = () => {
     'estabilizacion': 57,
     'aduana': 71,
     'banda': 86,
-    'embarque': 100
+    'embarque': 88,
+    'facturacion': 100
   };
 
   const STAGE_NAMES: Record<string, string> = {
@@ -3213,7 +3499,19 @@ export const PipelinePedidoView: React.FC = () => {
     'estabilizacion': 'Estabilización',
     'aduana': 'Aduana',
     'banda': 'Banda',
-    'embarque': 'Embarque'
+    'embarque': 'Embarque',
+    'facturacion': 'Facturación'
+  };
+
+  const STAGE_CHART_COLORS: Record<StageId, string> = {
+    'alta_pedido': '#3b82f6',
+    'almacen': '#64748b',
+    'inyeccion': '#f59e0b',
+    'estabilizacion': '#a855f7',
+    'aduana': '#f43f5e',
+    'banda': '#6366f1',
+    'embarque': '#10b981',
+    'facturacion': '#14b8a6'
   };
   const mapDeliveryRiskToSignal = (risk: string): 'VERDE' | 'AMARILLO' | 'ROJO' | 'GRIS' => {
     if (risk === 'VENCIDO' || risk === 'ALTO') return 'ROJO';
@@ -3239,7 +3537,8 @@ export const PipelinePedidoView: React.FC = () => {
       'estabilizacion': 0,
       'aduana': 0,
       'banda': 0,
-      'embarque': 0
+      'embarque': 0,
+      'facturacion': 0
     };
 
     let weightedSum = 0;
@@ -3264,7 +3563,9 @@ export const PipelinePedidoView: React.FC = () => {
       }
     });
 
-    const progress = totalPares > 0 ? Math.min(100, Math.round(weightedSum / totalPares)) : 0;
+    const completedPairs = getCompletedPairsFromStages(pairsByStage);
+    const producedPairs = getProducedPairsFromStages(pairsByStage, completedPairs);
+    const progress = totalPares > 0 ? Math.min(100, Math.round((producedPairs / totalPares) * 100)) : 0;
     const avgTimeMin = countWithTime > 0 ? Math.round(totalTimeMin / countWithTime) : 180; // default to 3 hours if none
 
     // Dominant stage calculation
@@ -3306,60 +3607,68 @@ export const PipelinePedidoView: React.FC = () => {
 
     return {
       ...o,
-      totalPares,
-      progress,
+    totalPares,
+    producedPairs,
+    progress,
       avgTimeMin,
       dominantStage,
       risk,
       pairsByStage,
       batchesCount: orderBatches.length,
-      shippedPairs: pairsByStage['embarque'] || 0,
-      inProcessPairs: orderBatches
-        .filter(b => !isDeliveredBatch(b))
-        .reduce((sum, b) => sum + getBatchPairs(b), 0)
+      shippedPairs: completedPairs,
+      inProcessPairs: Math.max(0, totalPares - completedPairs)
     };
   });
-  const erpOrdersWithMetrics = (operationalData?.orderPipeline ?? []).map(o => ({
-    id: o.id,
-    tenantId: currentTenant.id,
-    clientId: o.cliente,
-    clientName: o.cliente,
-    modelId: o.modelo || 'varios',
-    modelName: o.modelo || 'Varios modelos',
-    modelo: o.modelo || 'Varios modelos',
-    color: o.color || 'N/D',
-    quantity: o.totalPares,
-    exchangeRate,
-    totalUSD: 0,
-    totalMXN: 0,
-    createdAt: o.fechaAlta || '',
-    deliveryDate: o.fechaCompromiso || '',
-    status: o.progress >= 100 ? 'COMPLETADO' : 'PROCESANDO',
-    discountAuthorized: false,
-    discountPercentage: 0,
-    cliente: o.cliente,
-    oc: o.oc || undefined,
-    fechaAlta: o.fechaAlta || undefined,
-    fechaCompromiso: o.fechaCompromiso || undefined,
-    totalPares: o.totalPares,
-    estatus: o.progress >= 100 ? 'COMPLETADO' : 'PROCESANDO',
-    porcentajeAvance: o.progress,
-    riesgoEntrega: o.risk,
-    progress: o.progress,
-    avgTimeMin: o.avgTimeMin ?? 0,
-    dominantStage: o.dominantStage,
-    risk: mapDeliveryRiskToSignal(o.risk),
-    pairsByStage: o.pairsByStage,
-    batchesCount: o.batchesCount,
-    shippedPairs: o.shippedPairs,
-    inProcessPairs: o.inProcessPairs
-  }));
+  const erpOrdersWithMetrics = (operationalData?.orderPipeline ?? []).map<(typeof fallbackOrdersWithMetrics)[number] & { modelo: string }>(o => {
+    const producedPairs = getProducedPairsFromStages(o.pairsByStage, o.producedPairs ?? o.shippedPairs ?? 0);
+    const shippedPairs = getCompletedPairsFromStages(o.pairsByStage, o.shippedPairs ?? 0);
+    const progress = o.totalPares > 0 ? Math.min(100, Math.round((producedPairs / o.totalPares) * 100)) : 0;
+    const completed = o.totalPares > 0 && shippedPairs >= o.totalPares;
+
+    return {
+      id: o.id,
+      tenantId: currentTenant.id,
+      clientId: o.cliente,
+      clientName: o.cliente,
+      modelId: o.modelo || 'varios',
+      modelName: o.modelo || 'Varios modelos',
+      modelo: o.modelo || 'Varios modelos',
+      color: o.color || 'N/D',
+      quantity: o.totalPares,
+      exchangeRate,
+      totalUSD: 0,
+      totalMXN: 0,
+      createdAt: o.fechaAlta || '',
+      deliveryDate: o.fechaCompromiso || '',
+      status: completed ? 'COMPLETADO' : 'PROCESANDO',
+      discountAuthorized: false,
+      discountPercentage: 0,
+      cliente: o.cliente,
+      oc: o.oc || undefined,
+      fechaAlta: o.fechaAlta || undefined,
+      fechaCompromiso: o.fechaCompromiso || undefined,
+      totalPares: o.totalPares,
+      producedPairs,
+      estatus: completed ? 'COMPLETADO' : 'PROCESANDO',
+      porcentajeAvance: progress,
+      riesgoEntrega: o.risk,
+      progress,
+      avgTimeMin: o.avgTimeMin ?? 0,
+      dominantStage: o.dominantStage,
+      risk: mapDeliveryRiskToSignal(o.risk),
+      pairsByStage: o.pairsByStage,
+      batchesCount: o.batchesCount,
+      shippedPairs,
+      inProcessPairs: Math.max(0, o.totalPares - shippedPairs)
+    };
+  });
   // Fuente unica: pedidos siempre desde el ERP server-side (universo completo del
   // FDB). Sin fallback al bootstrap limitado.
   const allOrders = operationalData ? erpOrdersWithMetrics : [];
+  type PipelineOrderRow = typeof allOrders[number];
   void fallbackOrdersWithMetrics;
-  const isOpenOrder = (o: { progress: number; status?: string; estatus?: string }) =>
-    o.progress < 100 && o.status !== 'CANCELADO' && o.estatus !== 'CANCELADO';
+  const isOpenOrder = (o: { totalPares: number; shippedPairs: number; status?: string; estatus?: string }) =>
+    o.shippedPairs < o.totalPares && o.status !== 'CANCELADO' && o.estatus !== 'CANCELADO';
 
   // Unique attribute pools for Filter dropdowns
   const clientOptions = Array.from(new Set(allOrders.map(o => o.cliente || o.clientName || ''))).filter(Boolean);
@@ -3399,8 +3708,9 @@ export const PipelinePedidoView: React.FC = () => {
   const totalShippedPairs = activeOrders.reduce((sum, o) => sum + o.shippedPairs, 0);
   const totalInProcessPairs = activeOrders.reduce((sum, o) => sum + o.inProcessPairs, 0);
   
-  // Pending Backlog
-  const pendingBacklog = Math.max(0, totalCommittedPairs - totalShippedPairs);
+  const monthlyShippedPairs = (operationalData?.productionHourly ?? [])
+    .filter(row => row.area === 'EMBARQUE')
+    .reduce((sum, row) => sum + row.produccionReal, 0);
 
   // Weighted Average Progress across active/filtered orders
   const avgProgress = totalCommittedPairs > 0
@@ -3417,7 +3727,15 @@ export const PipelinePedidoView: React.FC = () => {
   const overdueOpenPairs = overdueOpenOrders.reduce((sum, o) => sum + o.inProcessPairs, 0);
 
   // Selected Order
-  const activeSelectedOrder = filteredOrders.find(o => o.id === selectedOrderId) || filteredOrders[0] || null;
+  const activeSelectedOrder = selectedOrderId
+    ? filteredOrders.find(o => o.id === selectedOrderId) || null
+    : null;
+  const isOrderPanelOpen = showOrderPanel && Boolean(activeSelectedOrder);
+
+  const handleCloseOrderPanel = () => {
+    setShowOrderPanel(false);
+    setSelectedOrderId(null);
+  };
 
   // Safe time duration display formatter
   const formatTimeMinutes = (min: number) => {
@@ -3425,6 +3743,51 @@ export const PipelinePedidoView: React.FC = () => {
     const h = Math.floor(min / 60);
     const m = Math.floor(min % 60);
     return `${h}h ${String(m).padStart(2, '0')}m`;
+  };
+
+  const daysBetweenDates = (start?: string, end?: string): number | null => {
+    const startMs = dateOnlyTime(start);
+    const endMs = dateOnlyTime(end);
+    if (startMs === null || endMs === null) return null;
+    return Math.max(0, Math.round((endMs - startMs) / 86_400_000));
+  };
+
+  const elapsedProductionDays = (start?: string): number | null => {
+    const startMs = dateOnlyTime(start);
+    const todayMs = dateOnlyTime(new Date().toISOString());
+    if (startMs === null || todayMs === null) return null;
+    return Math.max(0, Math.round((todayMs - startMs) / 86_400_000));
+  };
+
+  const percentage = (part: number | null, total: number | null): number => {
+    if (part === null || total === null || total <= 0) return 0;
+    return Math.round((part / total) * 100);
+  };
+
+  const getOrderProgressScheduleMetrics = (o: PipelineOrderRow) => {
+    const dateAlta = o.fechaAlta?.split('T')[0] || o.createdAt?.split('T')[0] || 'N/A';
+    const dateComp = o.fechaCompromiso?.split('T')[0] || o.deliveryDate?.split('T')[0] || 'N/A';
+    const programmedDays = daysBetweenDates(dateAlta, dateComp);
+    const elapsedDays = elapsedProductionDays(dateAlta);
+    const productionDaysPct = percentage(elapsedDays, programmedDays);
+    const facturacionPairs = getCompletedPairsFromStages(o.pairsByStage, o.shippedPairs || 0);
+    const producedPairs = getProducedPairsFromStages(o.pairsByStage, o.producedPairs ?? o.shippedPairs ?? 0);
+    const progressPct = percentage(producedPairs, o.totalPares);
+    const remainingPairs = Math.max(0, o.totalPares - producedPairs);
+    const remainingPct = Math.max(0, 100 - progressPct);
+
+    return {
+      dateAlta,
+      dateComp,
+      programmedDays,
+      elapsedDays,
+      productionDaysPct,
+      facturacionPairs,
+      producedPairs,
+      progressPct,
+      remainingPairs,
+      remainingPct
+    };
   };
 
   const handleClearFilters = () => {
@@ -3441,6 +3804,23 @@ export const PipelinePedidoView: React.FC = () => {
   };
 
   // Stacked Bar Chart data: Top 5 orders by Volume
+  const bulletChartData = filteredOrders
+    .map(o => {
+      const metrics = getOrderProgressScheduleMetrics(o);
+      const scheduleGap = metrics.productionDaysPct - metrics.progressPct;
+      return {
+        ...metrics,
+        id: o.id,
+        cliente: o.cliente || o.clientName,
+        risk: o.risk,
+        totalPares: o.totalPares,
+        scheduleGap
+      };
+    })
+    .filter(o => o.programmedDays !== null)
+    .sort((a, b) => b.scheduleGap - a.scheduleGap)
+    .slice(0, 12);
+
   const stackedChartData = activeOrders.slice(0, 5).map(o => ({
     name: o.id,
     'Alta Pedido': o.pairsByStage['alta_pedido'] || 0,
@@ -3450,6 +3830,7 @@ export const PipelinePedidoView: React.FC = () => {
     'Aduana': o.pairsByStage['aduana'] || 0,
     'Banda': o.pairsByStage['banda'] || 0,
     'Entrega': o.pairsByStage['embarque'] || 0,
+    'Facturación': o.pairsByStage['facturacion'] || 0,
   }));
 
   const lineChartData = (operationalData?.dailyProduction ?? []).slice(-15).map(row => ({
@@ -3457,9 +3838,9 @@ export const PipelinePedidoView: React.FC = () => {
     'Pares Producidos': row.pares
   }));
 
-  // Ranking data: Backlog
-  const backlogRanking = [...activeOrders]
-    .map(o => ({ name: o.id, value: o.inProcessPairs }))
+  // Ranking data: shipped pairs
+  const shippedRanking = [...activeOrders]
+    .map(o => ({ name: o.id, value: o.shippedPairs }))
     .sort((a, b) => b.value - a.value)
     .slice(0, 4);
 
@@ -3474,16 +3855,16 @@ export const PipelinePedidoView: React.FC = () => {
     .sort((a, b) => b.value - a.value)
     .slice(0, 4);
 
-  // Generate dynamic array data of pairs per stage for selected order for D3 rendering
-  const selectedStagesArray = activeSelectedOrder ? [
-    { name: 'Entrega', value: activeSelectedOrder.pairsByStage['embarque'] || 0, color: '#10b981' },
-    { name: 'Banda', value: activeSelectedOrder.pairsByStage['banda'] || 0, color: '#6366f1' },
-    { name: 'Aduana', value: activeSelectedOrder.pairsByStage['aduana'] || 0, color: '#f43f5e' },
-    { name: 'Estabilización', value: activeSelectedOrder.pairsByStage['estabilizacion'] || 0, color: '#a855f7' },
-    { name: 'Inyección', value: activeSelectedOrder.pairsByStage['inyeccion'] || 0, color: '#f59e0b' },
-    { name: 'Almacén', value: activeSelectedOrder.pairsByStage['almacen'] || 0, color: '#64748b' },
-    { name: 'Alta Pedido', value: activeSelectedOrder.pairsByStage['alta_pedido'] || 0, color: '#3b82f6' }
-  ] : [];
+  // Generate pairs per stage in the same department order used by the dashboard.
+  const selectedStagesArray = activeSelectedOrder
+    ? [...STAGES]
+        .sort((a, b) => a.order - b.order)
+        .map(stage => ({
+          name: STAGE_NAMES[stage.id] || stage.name,
+          value: activeSelectedOrder.pairsByStage[stage.id] || 0,
+          color: STAGE_CHART_COLORS[stage.id]
+        }))
+    : [];
 
   // Lookup defects of the batches mapped to selected order
   const orderBatchesIds = activeSelectedOrder 
@@ -3491,34 +3872,26 @@ export const PipelinePedidoView: React.FC = () => {
     : [];
   const associatedDefects = defects.filter(d => orderBatchesIds.includes(d.batchId));
 
+  if (backendEnabled && operationalLoading && !operationalData) {
+    return <ModuleLoadingState label="Pipeline por Pedido" />;
+  }
+
+  if (backendEnabled && operationalError && !operationalData) {
+    return <ModuleDataErrorState label={operationalError} />;
+  }
+
   return (
     <div className="space-y-6">
 
-      {/* RETAIN TENANT-AWARE HEADER BLOCK */}
-      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-cyan-400 uppercase tracking-widest font-bold block mb-1">
-            CONSOLA COMERCIAL Y TRAZABILIDAD INDUSTRIAL
-          </span>
-          <h2 className="text-xl font-black font-sans text-slate-100 uppercase tracking-tight leading-none mb-1 flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping"></span>
-            Pipeline de Pedidos Consolidado
-          </h2>
-          <p className="text-xs text-slate-400 font-sans">
-            Visibilidad de entrega comercial, lotes por etapa, riesgos e inventarios.
-          </p>
-        </div>
-      </div>
 
       {/* 1. FILTROS SUPERIORES */}
-      <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-4">
-        <div className="flex items-center gap-1.5 border-b border-slate-900 pb-3">
-          <Filter className="w-4 h-4 text-cyan-500" />
-          <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider">
-            Consola Inteligente de Filtrado de Pedidos
-          </h3>
-        </div>
-
+      <CompactFilterPanel
+        id="pipeline-pedido-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={handleClearFilters}
+        summary={filterSummary([filtroCliente, filtroOC, filtroPedido, filtroModelo, filtroColor, filtroFechaAlta, filtroFechaCompromiso, filtroEstatus, filtroRiesgo, filtroEtapaDominante], 'Todos los pedidos')}
+      >
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
           
           {/* Cliente */}
@@ -3649,36 +4022,9 @@ export const PipelinePedidoView: React.FC = () => {
             </select>
           </div>
 
-          {/* Riesgo */}
-          <div className="space-y-1">
-            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-450 block">
-              Riesgo Estimado SLA
-            </label>
-            <select
-              value={filtroRiesgo}
-              onChange={(e) => setFiltroRiesgo(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-800 rounded-lg p-1.5 text-xs text-slate-200 focus:outline-none"
-            >
-              <option value="">-- Todos --</option>
-              <option value="VERDE">🟢 Bajo / En tiempo</option>
-              <option value="AMARILLO">🟡 Medio (Riesgo)</option>
-              <option value="ROJO">🔴 Alto / Vencido</option>
-              <option value="GRIS">⚪ Sin fecha</option>
-            </select>
-          </div>
-
         </div>
 
-        <div className="flex justify-end pt-2 border-t border-slate-900">
-          <button
-            onClick={handleClearFilters}
-            className="flex items-center gap-1 px-3 py-1.5 bg-slate-900 hover:bg-slate-850 text-slate-400 hover:text-white rounded-lg text-xs font-mono transition border border-slate-850 cursor-pointer text-right"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Limpiar Filtros
-          </button>
-        </div>
-      </div>
+      </CompactFilterPanel>
 
       {/* 2. KPIS SUPERIORES */}
       <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-5 gap-4">
@@ -3690,7 +4036,7 @@ export const PipelinePedidoView: React.FC = () => {
           <div className="text-2xl font-black font-mono text-cyan-400 leading-none">
             {activeOrders.length}
           </div>
-          <span className="text-[9px] font-mono text-slate-550 block">En planta productiva</span>
+          <span className="text-[9px] font-mono text-slate-550 block">Sin salida completa registrada</span>
         </div>
 
         <div className="p-4 bg-slate-950 border border-slate-900 rounded-xl space-y-1.5 shadow-md">
@@ -3705,12 +4051,12 @@ export const PipelinePedidoView: React.FC = () => {
 
         <div className="p-4 bg-slate-950 border border-slate-900 rounded-xl space-y-1.5 shadow-md">
           <span className="text-[10px] font-mono font-bold text-slate-500 uppercase tracking-widest block leading-tight">
-            Pares en Proceso
+            Pendientes de salida
           </span>
           <div className="text-2xl font-black font-mono text-amber-500 leading-none">
             {totalInProcessPairs.toLocaleString()}
           </div>
-          <span className="text-[9px] font-mono text-amber-550 block">WIP en manufactura</span>
+          <span className="text-[9px] font-mono text-amber-550 block">Comprometidos menos salidas escaneadas</span>
         </div>
 
         <div className="p-4 bg-slate-905 border border-slate-900 rounded-xl space-y-1.5 shadow-md">
@@ -3720,17 +4066,17 @@ export const PipelinePedidoView: React.FC = () => {
           <div className="text-2xl font-black font-mono text-emerald-400 leading-none">
             {totalShippedPairs.toLocaleString()}
           </div>
-          <span className="text-[9px] font-mono text-slate-500 block">Completados liberados</span>
+          <span className="text-[9px] font-mono text-slate-500 block">Con salida escaneada de Embarque</span>
         </div>
 
         <div className="p-4 bg-slate-955 border border-slate-909 rounded-xl space-y-1.5 shadow-md">
           <span className="text-[10px] font-mono font-bold text-indigo-450 uppercase tracking-widest block leading-tight">
-            Backlog Pendiente
+            Salidas de Embarque Hoy
           </span>
           <div className="text-2xl font-black font-mono text-indigo-400 leading-none">
-            {pendingBacklog.toLocaleString()}
+            {monthlyShippedPairs.toLocaleString()}
           </div>
-          <span className="text-[9px] font-mono text-slate-500 block">En proceso - entregados</span>
+          <span className="text-[9px] font-mono text-slate-500 block">{todayPlantDate()}</span>
         </div>
 
         <div className="p-4 bg-rose-950/10 border border-rose-950/40 rounded-xl space-y-1.5 shadow-md">
@@ -3747,18 +4093,127 @@ export const PipelinePedidoView: React.FC = () => {
 
       </div>
 
+      {/* 3. BULLET CHART: AVANCE VS DIAS PROGRAMADOS */}
+      <div className="bg-slate-950 border border-slate-900 rounded-xl p-4 shadow-xl">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-900 pb-3">
+          <div>
+            <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider">
+              Avance de Producción vs Días Programados
+            </h3>
+            <p className="mt-1 text-[10px] text-slate-500 font-sans leading-tight">
+              Bullet chart por pedido: barra = % avance producción, marca = % días transcurridos del programa.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2 text-[9px] font-mono uppercase font-bold">
+            <span className="inline-flex items-center gap-1 text-emerald-300"><span className="h-2 w-2 rounded-full bg-emerald-400"></span>En ritmo</span>
+            <span className="inline-flex items-center gap-1 text-amber-300"><span className="h-2 w-2 rounded-full bg-amber-400"></span>Tensión</span>
+            <span className="inline-flex items-center gap-1 text-rose-300"><span className="h-2 w-2 rounded-full bg-rose-500"></span>Atrasado</span>
+          </div>
+        </div>
+
+        <div className="mt-4 overflow-x-auto">
+          {bulletChartData.length === 0 ? (
+            <div className="h-[100px] flex items-center justify-center text-[10px] text-slate-600 font-mono">
+              SIN PEDIDOS CON FECHAS PROGRAMADAS
+            </div>
+          ) : (
+            <div className="min-w-[720px] space-y-3">
+              <div className="grid grid-cols-[140px_minmax(320px,1fr)_150px] gap-4 px-1 text-[9px] font-mono uppercase tracking-wider text-slate-500">
+                <span>Pedido</span>
+                <div className="grid grid-cols-5">
+                  {[0, 25, 50, 75, 100].map(mark => (
+                    <span key={mark} className={mark === 100 ? 'text-right' : ''}>{mark}%</span>
+                  ))}
+                </div>
+                <span className="text-right">Lectura</span>
+              </div>
+
+              {bulletChartData.map(item => {
+                const markerPct = Math.max(0, Math.min(100, item.productionDaysPct));
+                const progressWidth = Math.max(0, Math.min(100, item.progressPct));
+                const statusTone = item.scheduleGap > 10
+                  ? {
+                      label: 'ATRASADO',
+                      fill: 'bg-rose-500',
+                      text: 'text-rose-300',
+                      border: 'border-rose-900/50',
+                      marker: 'bg-rose-200'
+                    }
+                  : item.scheduleGap > 0
+                    ? {
+                        label: 'TENSION',
+                        fill: 'bg-amber-400',
+                        text: 'text-amber-300',
+                        border: 'border-amber-900/50',
+                        marker: 'bg-amber-100'
+                      }
+                    : {
+                        label: 'EN RITMO',
+                        fill: 'bg-emerald-400',
+                        text: 'text-emerald-300',
+                        border: 'border-emerald-900/50',
+                        marker: 'bg-cyan-100'
+                      };
+
+                return (
+                  <div key={item.id} className={`grid grid-cols-[140px_minmax(320px,1fr)_150px] gap-4 items-center rounded-lg border ${statusTone.border} bg-slate-900/35 px-3 py-2`}>
+                    <div className="min-w-0">
+                      <div className="truncate text-[11px] font-mono font-black text-cyan-300" title={item.id}>{item.id}</div>
+                      <div className="truncate text-[9px] text-slate-500" title={item.cliente}>{item.cliente}</div>
+                    </div>
+
+                    <div className="relative h-9">
+                      <div className="absolute inset-x-0 top-3 h-3 rounded-sm bg-slate-800">
+                        {[25, 50, 75].map(mark => (
+                          <span
+                            key={mark}
+                            className="absolute top-0 h-3 w-px bg-slate-700"
+                            style={{ left: `${mark}%` }}
+                          />
+                        ))}
+                        <span
+                          className={`absolute left-0 top-0 h-3 rounded-sm ${statusTone.fill}`}
+                          style={{ width: `${progressWidth}%` }}
+                        />
+                      </div>
+                      <span
+                        className={`absolute top-0 h-9 w-1 rounded-full ${statusTone.marker} shadow-[0_0_0_1px_rgba(15,23,42,0.9)]`}
+                        style={{ left: `${markerPct}%`, transform: 'translateX(-50%)' }}
+                        title={`${item.productionDaysPct}% dias consumidos`}
+                      />
+                    </div>
+
+                    <div className="text-right font-mono">
+                      <div className={`text-[10px] font-black ${statusTone.text}`}>{statusTone.label}</div>
+                      <div className="text-[9px] text-slate-400">
+                        Avance {item.progressPct}% / Dias {item.productionDaysPct}%
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <div className="flex flex-wrap justify-between gap-2 px-1 text-[9px] font-mono text-slate-500">
+                <span>Ordenado por mayor desfase: % dias transcurridos menos % avance.</span>
+                <span>Top {bulletChartData.length} pedidos filtrados</span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* 4. GRÁFICAS RECHARTS SECTION */}
-      <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         
         {/* Grafica Stacked Bars */}
-        <div className="xl:col-span-2 bg-slate-950 border border-slate-900 rounded-xl p-4 shadow-xl">
+        <div className="bg-slate-950 border border-slate-900 rounded-xl p-4 shadow-xl">
           <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
             Distribución de Pares por Etapa (Top 5 Pedidos Activos)
           </h3>
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-tight">
             Desglosado de calzado cargado actualmente por cada subestación de control industrial.
           </p>
-          <div className="h-60 overflow-x-auto">
+          <div className="h-[280px] overflow-x-auto">
             {stackedChartData.length === 0 ? (
               <div className="h-full flex flex-col justify-center items-center text-slate-550">
                 <span>Sin datos de pedidos</span>
@@ -3774,8 +4229,8 @@ export const PipelinePedidoView: React.FC = () => {
                   <RechartsXAxis dataKey="name" stroke="#64748b" style={{ fontSize: '9px', fontFamily: 'monospace' }} />
                   <RechartsYAxis stroke="#64748b" style={{ fontSize: '9px', fontFamily: 'monospace' }} />
                   <RechartsTooltip 
-                    contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', borderRadius: '8px' }}
-                    labelStyle={{ color: '#94a3b8', fontSize: '10px', fontWeight: 'bold' }}
+                    contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '8px', color: '#0f172a' }}
+                    labelStyle={{ color: '#0f172a', fontSize: '10px', fontWeight: 'bold' }}
                     itemStyle={{ fontSize: '10px' }}
                   />
                   <RechartsLegend wrapperStyle={{ fontSize: '8px', paddingTop: '10px' }} />
@@ -3786,6 +4241,7 @@ export const PipelinePedidoView: React.FC = () => {
                   <RechartsBar dataKey="Aduana" stackId="a" fill="#f43f5e" />
                   <RechartsBar dataKey="Banda" stackId="a" fill="#6366f1" />
                   <RechartsBar dataKey="Entrega" stackId="a" fill="#10b981" />
+                  <RechartsBar dataKey="Facturación" stackId="a" fill="#14b8a6" />
                 </RechartsBarChart>
               </RechartsResponsiveContainer>
               </div>
@@ -3801,7 +4257,7 @@ export const PipelinePedidoView: React.FC = () => {
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-tight">
             Histórico FDB de pares producidos por día.
           </p>
-          <div className="h-60 overflow-x-auto">
+          <div className="h-[280px] overflow-x-auto">
             {lineChartData.length === 0 ? (
               <div className="h-full flex items-center justify-center text-[10px] text-slate-600 font-mono">SIN DATOS FDB EN PERIODO</div>
             ) : (
@@ -3815,9 +4271,9 @@ export const PipelinePedidoView: React.FC = () => {
                 <RechartsXAxis dataKey="day" stroke="#64748b" style={{ fontSize: '9px' }} />
                 <RechartsYAxis stroke="#64748b" style={{ fontSize: '9px' }} />
                 <RechartsTooltip
-                  contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', borderRadius: '8px' }}
-                  labelStyle={{ color: '#94a3b8', fontSize: '10px' }}
-                  itemStyle={{ fontSize: '10px', color: '#22d3ee' }}
+                  contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '8px', color: '#0f172a' }}
+                  labelStyle={{ color: '#0f172a', fontSize: '10px' }}
+                  itemStyle={{ fontSize: '10px' }}
                 />
                 <RechartsLine type="monotone" dataKey="Pares Producidos" stroke="#06b6d4" strokeWidth={3} dot={{ r: 4 }} />
               </RechartsLineChart>
@@ -3834,13 +4290,13 @@ export const PipelinePedidoView: React.FC = () => {
               Rankings Críticos de Carga
             </h3>
             
-            {/* 1. Mayor Backlog */}
+            {/* 1. Mayor embarque */}
             <div className="space-y-2 mb-4">
               <span className="text-[10px] font-mono text-indigo-400 font-bold uppercase tracking-wider block">
-                🚨 Mayor Backlog de Pares Pendientes
+                Pares embarcados por pedido
               </span>
               <div className="space-y-1.5">
-                {backlogRanking.map((item, idx) => (
+                {shippedRanking.map((item, idx) => (
                   <div key={idx} className="flex justify-between items-center bg-slate-900/50 px-2 py-1 rounded border border-slate-900 text-xs">
                     <span className="font-mono text-slate-300 font-bold">{item.name}</span>
                     <span className="font-mono text-indigo-300 font-bold">{(item.value).toLocaleString()} pares</span>
@@ -3855,10 +4311,10 @@ export const PipelinePedidoView: React.FC = () => {
       </div>
 
       {/* 3. TABLA PRINCIPAL POR PEDIDO + PANEL DERECHO DE DETALLE */}
-      <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
+      <div className="grid grid-cols-1 gap-6">
         
-        {/* Table Spreadsheet container (takes column spanning 3) */}
-        <div className="xl:col-span-3 bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl flex flex-col justify-between overflow-hidden">
+        {/* Table Spreadsheet container */}
+        <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl flex flex-col justify-between overflow-hidden">
           
           <div className="space-y-4">
             <div className="flex justify-between items-center flex-wrap gap-2">
@@ -3875,7 +4331,9 @@ export const PipelinePedidoView: React.FC = () => {
 
             {/* Core Table View Scroll */}
             <div className="overflow-x-auto border border-slate-900 rounded-lg scrollbar-thin">
-              <table className="w-full text-left border-collapse select-none">
+              <PaginatedTable<(typeof filteredOrders)[number]> data={filteredOrders}>
+            {pageRows => (
+          <table className="w-full text-left border-collapse select-none">
                 <thead>
                   <tr className="bg-slate-900 border-b border-slate-800 text-[10px] font-mono text-slate-400 uppercase tracking-wider leading-none">
                     <th className="py-3 px-3 min-w-[130px] font-bold">Cliente</th>
@@ -3883,7 +4341,13 @@ export const PipelinePedidoView: React.FC = () => {
                     <th className="py-3 px-3 min-w-[110px] font-bold">Folio Pedido</th>
                     <th className="py-3 px-3 min-w-[90px] font-bold">Fecha Alta</th>
                     <th className="py-3 px-3 min-w-[100px] font-bold">Fecha Comp.</th>
+                    <th className="py-3 px-3 min-w-[85px] font-bold text-right">Días Prog.</th>
+                    <th className="py-3 px-3 min-w-[95px] font-bold text-right">% Días Prod.</th>
+                    <th className="py-3 px-3 min-w-[95px] font-bold text-right">% Progreso</th>
                     <th className="py-3 px-3 min-w-[90px] font-bold text-right">Total Pares</th>
+                    <th className="py-3 px-3 min-w-[110px] font-bold text-right">Pares Producidos</th>
+                    <th className="py-3 px-3 min-w-[110px] font-bold text-right">Pares Restantes</th>
+                    <th className="py-3 px-3 min-w-[95px] font-bold text-right">% Restante</th>
                     <th className="py-3 px-2 min-w-[65px] text-center text-blue-400 font-extrabold bg-blue-950/10">Alta</th>
                     <th className="py-3 px-2 min-w-[65px] text-center text-slate-350 font-extrabold bg-slate-900/10">Alm.</th>
                     <th className="py-3 px-2 min-w-[65px] text-center text-amber-500 font-extrabold bg-amber-950/10">Inye.</th>
@@ -3891,49 +4355,43 @@ export const PipelinePedidoView: React.FC = () => {
                     <th className="py-3 px-2 min-w-[65px] text-center text-rose-450 font-extrabold bg-rose-950/10">Adu.</th>
                     <th className="py-3 px-2 min-w-[65px] text-center text-indigo-400 font-extrabold bg-indigo-950/10">Bnd.</th>
                     <th className="py-3 px-2 min-w-[65px] text-center text-emerald-400 font-extrabold bg-emerald-950/10">Emb.</th>
+                    <th className="py-3 px-2 min-w-[75px] text-center text-teal-400 font-extrabold bg-teal-950/10">Fact.</th>
                     <th className="py-3 px-3 min-w-[95px] font-bold">Estatus</th>
-                    <th className="py-3 px-3 min-w-[105px] font-bold">Riesgo</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-900 text-[11px] font-mono">
                   {filteredOrders.length === 0 ? (
                     <tr>
-                      <td colSpan={15} className="py-12 text-center text-slate-500 text-xs">
+                      <td colSpan={21} className="py-12 text-center text-slate-500 text-xs">
                         ⚠️ No se encontraron pedidos con los criterios ingresados.
                       </td>
                     </tr>
                   ) : (
-                    filteredOrders.map(o => {
+                    pageRows.map(o => {
                       const isSelected = activeSelectedOrder?.id === o.id;
-                      const dateAlta = o.fechaAlta?.split('T')[0] || o.createdAt?.split('T')[0] || 'N/A';
-                      const dateComp = o.fechaCompromiso?.split('T')[0] || o.deliveryDate?.split('T')[0] || 'N/A';
-                      
-                      // Risk Badge Styling
-                      let riskStyle = "bg-emerald-950/40 text-emerald-400 border border-emerald-800/40";
-                      let riskText = "🟢 Bajo";
-                      if (o.risk === 'ROJO') {
-                        riskStyle = "bg-rose-950/40 text-rose-400 border border-rose-800/40";
-                        riskText = "🔴 Alto / Venc.";
-                      } else if (o.risk === 'AMARILLO') {
-                        riskStyle = "bg-amber-950/40 text-amber-500 border border-amber-850/40";
-                        riskText = "🟡 Medio";
-                      } else if (o.risk === 'GRIS') {
-                        riskStyle = "bg-slate-900/60 text-slate-400 border border-slate-800";
-                        riskText = "⚪ Sin sLA";
-                      }
+                      const metrics = getOrderProgressScheduleMetrics(o);
 
                       return (
                         <tr 
                           key={o.id}
-                          onClick={() => setSelectedOrderId(o.id)}
+                          onClick={() => {
+                            setSelectedOrderId(o.id);
+                            setShowOrderPanel(true);
+                          }}
                           className={`hover:bg-slate-900/60 transition cursor-pointer ${isSelected ? 'bg-slate-900 border-l-4 border-l-cyan-500' : ''}`}
                         >
                           <td className="py-3 px-3 font-sans font-medium text-slate-350 truncate max-w-[150px]" title={o.cliente || o.clientName}>{o.cliente || o.clientName}</td>
                           <td className="py-3 px-3 text-slate-400">{o.oc || 'N/A'}</td>
                           <td className="py-3 px-3 font-bold text-cyan-400 font-mono">{o.id}</td>
-                          <td className="py-3 px-3 text-slate-450">{dateAlta}</td>
-                          <td className="py-3 px-3 text-slate-300 font-semibold">{dateComp}</td>
+                          <td className="py-3 px-3 text-slate-450">{metrics.dateAlta}</td>
+                          <td className="py-3 px-3 text-slate-300 font-semibold">{metrics.dateComp}</td>
+                          <td className="py-3 px-3 text-right text-slate-300">{metrics.programmedDays ?? 'N/A'}</td>
+                          <td className="py-3 px-3 text-right text-cyan-300 font-bold">{metrics.productionDaysPct}%</td>
+                          <td className="py-3 px-3 text-right text-emerald-300 font-bold">{metrics.progressPct}%</td>
                           <td className="py-3 px-3 text-right font-black text-slate-100">{o.totalPares.toLocaleString()}</td>
+                          <td className="py-3 px-3 text-right font-black text-cyan-300">{metrics.producedPairs.toLocaleString()}</td>
+                          <td className="py-3 px-3 text-right font-black text-amber-300">{metrics.remainingPairs.toLocaleString()}</td>
+                          <td className="py-3 px-3 text-right text-amber-300 font-bold">{metrics.remainingPct}%</td>
                           
                           {/* 7 Stage details mapped individually with custom background densities */}
                           <td className="py-3 px-2 text-center text-blue-300 bg-blue-950/5">{(o.pairsByStage['alta_pedido'] || 0).toLocaleString()}</td>
@@ -3943,15 +4401,11 @@ export const PipelinePedidoView: React.FC = () => {
                           <td className="py-3 px-2 text-center text-rose-300 bg-rose-950/5">{(o.pairsByStage['aduana'] || 0).toLocaleString()}</td>
                           <td className="py-3 px-2 text-center text-indigo-300 bg-indigo-950/5">{(o.pairsByStage['banda'] || 0).toLocaleString()}</td>
                           <td className="py-3 px-2 text-center text-emerald-400 bg-emerald-950/5">{(o.pairsByStage['embarque'] || 0).toLocaleString()}</td>
+                          <td className="py-3 px-2 text-center text-teal-300 bg-teal-950/5">{metrics.facturacionPairs.toLocaleString()}</td>
                           
                           <td className="py-3 px-3">
                             <span className="px-1.5 py-0.5 rounded-md uppercase font-black text-[9px] bg-slate-900 text-slate-300 border border-slate-800">
                               {o.status}
-                            </span>
-                          </td>
-                          <td className="py-3 px-3">
-                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${riskStyle}`}>
-                              {riskText}
                             </span>
                           </td>
                         </tr>
@@ -3960,26 +4414,38 @@ export const PipelinePedidoView: React.FC = () => {
                   )}
                 </tbody>
               </table>
+            )}
+          </PaginatedTable>
             </div>
 
           </div>
 
           <div className="pt-4 flex justify-between items-center text-xs text-slate-500 font-mono border-t border-slate-900 mt-4">
-            <span>Vista conserva riesgo por pedido y pares por etapa.</span>
+            <span>Vista conserva semáforo pendiente y pares por etapa.</span>
           </div>
 
         </div>
 
-        {/* 5. PANEL DE DETALLE LATERAL (Based on Selected Row / Default first) */}
-        <div className="xl:col-span-1">
-          {activeSelectedOrder ? (
-            <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-5 sticky top-6">
+        {/* 5. PANEL DE DETALLE MODAL */}
+          {isOrderPanelOpen && activeSelectedOrder && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={handleCloseOrderPanel}>
+            <aside className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-5 w-full max-w-[480px] max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
               
               {/* Detail Header */}
               <div className="border-b border-slate-900 pb-3">
-                <span className="text-[9px] font-mono text-cyan-400 font-bold uppercase tracking-widest block">
-                  Panel Diagnosticador de Pedido
-                </span>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-[9px] font-mono text-cyan-400 font-bold uppercase tracking-widest block">
+                    Panel Diagnosticador de Pedido
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCloseOrderPanel}
+                    className="rounded-md border border-slate-800 px-2 py-1 text-[10px] font-mono text-slate-400 hover:border-cyan-500 hover:text-cyan-300"
+                    aria-label="Cerrar panel de pedido"
+                  >
+                    ✕
+                  </button>
+                </div>
                 <div className="flex justify-between items-center mt-0.5">
                   <h3 className="text-base font-bold font-mono text-slate-100 uppercase">
                     {activeSelectedOrder.id}
@@ -4021,6 +4487,26 @@ export const PipelinePedidoView: React.FC = () => {
                     <div className="flex justify-between text-slate-350">
                       <span>Límite Compromiso:</span>
                       <span className="font-mono text-slate-100 font-bold">{activeSelectedOrder.fechaCompromiso?.split('T')[0] || 'N/A'}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-350"><span>Origen:</span><strong className="text-slate-200">{activeSelectedOrder.origin || 'N/D'}</strong></div>
+                    <div className="flex justify-between text-slate-350"><span>Descuento:</span><strong className="text-slate-200">{activeSelectedOrder.discountPercentage == null ? 'N/D' : `${activeSelectedOrder.discountPercentage}%`}</strong></div>
+                    <div className="flex justify-between text-slate-350"><span>Días crédito:</span><strong className="text-slate-200">{activeSelectedOrder.creditDays ?? 'N/D'}</strong></div>
+                    {activeSelectedOrder.notes && <p className="pt-1 border-t border-slate-800 text-[10px] text-slate-400 italic">{activeSelectedOrder.notes}</p>}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="text-[10px] font-mono font-bold text-slate-500 uppercase tracking-widest block">Pares por punto</span>
+                  <div className="grid grid-cols-2 gap-2 text-[9px] font-mono">
+                    <div className="bg-slate-900/40 border border-slate-900 rounded p-2">
+                      <strong className="text-cyan-400 block mb-1">Planeados</strong>
+                      {Object.entries(activeSelectedOrder.plannedPairsBySize || {}).map(([size, pairs]) => <div key={size} className="flex justify-between"><span>P{size}</span><span>{pairs}</span></div>)}
+                      {Object.keys(activeSelectedOrder.plannedPairsBySize || {}).length === 0 && <span className="text-slate-600">Sin datos</span>}
+                    </div>
+                    <div className="bg-slate-900/40 border border-slate-900 rounded p-2">
+                      <strong className="text-emerald-400 block mb-1">Facturados</strong>
+                      {Object.entries(activeSelectedOrder.shippedPairsBySize || {}).map(([size, pairs]) => <div key={size} className="flex justify-between"><span>P{size}</span><span>{pairs}</span></div>)}
+                      {Object.keys(activeSelectedOrder.shippedPairsBySize || {}).length === 0 && <span className="text-slate-600">Sin datos</span>}
                     </div>
                   </div>
                 </div>
@@ -4074,39 +4560,11 @@ export const PipelinePedidoView: React.FC = () => {
                   )}
                 </div>
 
-                {/* 6. Riesgo estimado de entrega */}
-                <div className="pt-2 border-t border-slate-900">
-                  <div className={`p-3 rounded-lg border flex items-start gap-2 text-xs ${
-                    activeSelectedOrder.risk === 'ROJO' ? 'bg-rose-950/20 border-rose-800/50 text-rose-300' :
-                    activeSelectedOrder.risk === 'AMARILLO' ? 'bg-amber-950/20 border-amber-800/50 text-amber-300' : 'bg-emerald-950/20 border-emerald-800/50 text-emerald-300'
-                  }`}>
-                    <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-                    <div className="space-y-1">
-                      <strong className="font-black uppercase tracking-wider block font-sans">
-                        Rango de Riesgo: {
-                          activeSelectedOrder.risk === 'ROJO' ? 'Fuerte Demora / Expirado' :
-                          activeSelectedOrder.risk === 'AMARILLO' ? 'Mediana Desviación' : 'Rango Óptimo de Entrega'
-                        }
-                      </strong>
-                      <p className="text-[10px] font-sans leading-normal text-slate-400">
-                        {activeSelectedOrder.risk === 'ROJO' ? 'Se requiere re-planificación urgente, desvío de máquina inyectora EVA o incremento manual de volumen de operarios.' :
-                         activeSelectedOrder.risk === 'AMARILLO' ? 'Existen pocas mermas pero la velocidad actual de la banda es reducida. Continuar monitorizando amortiguador.' : 'El pedido fluye en tiempo adecuado bajo las políticas de SLA pactadas con el distribuidor comercial.'}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
               </div>
 
-            </div>
-          ) : (
-            <div className="bg-slate-950 border border-slate-900 rounded-xl p-8 shadow-2xl space-y-3 text-center text-slate-500">
-              <Layers className="w-8 h-8 mx-auto text-slate-700 animate-pulse" />
-              <span className="text-[10px] font-mono text-slate-600 uppercase tracking-widest block">Consola Vacía</span>
-              <p className="text-xs">Selecciona un folio del listado principal para auditar sus lotes y curvas dD3.</p>
+            </aside>
             </div>
           )}
-        </div>
 
       </div>
 
@@ -4122,8 +4580,10 @@ interface HourlyProductionLog {
   fecha: string;        // YYYY-MM-DD
   hora: string;         // HH:00
   turno: 'MAÑANA' | 'TARDE' | 'NOCHE';
-  area: 'almacen' | 'inyeccion' | 'aduana' | 'banda' | 'embarque' | 'entregas' | 'salidas_tercera';
+  area: 'almacen' | 'inyeccion' | 'calidad' | 'aduana' | 'banda' | 'embarque' | 'entregas' | 'salidas_tercera';
   tarjetaViajera: string;
+  pedido?: string;
+  lote?: string;
   responsable: string;
   modeloName: string;
   color: string;
@@ -4137,6 +4597,7 @@ interface HourlyProductionLog {
 
 // Helper to seed realistic records for any given tenant
 export const ProduccionAreaView: React.FC = () => {
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const { currentTenant, addAuditLog, machines, bands, users, can, getGoalForAreaTurn } = useDashboard();
 
   const [logs, setLogs] = useState<HourlyProductionLog[]>([]);
@@ -4154,7 +4615,7 @@ export const ProduccionAreaView: React.FC = () => {
 
   // 2. Vista histórica timescale selector
   // 'tiempo_real' | 'dia' | 'semana' | 'mes' | 'rango'
-  const [timeframe, setTimeframe] = useState<'tiempo_real' | 'dia' | 'semana' | 'mes' | 'rango'>('rango');
+  const [timeframe, setTimeframe] = useState<'tiempo_real' | 'dia' | 'semana' | 'mes' | 'rango'>('dia');
 
   // 3. Filters States
   const [filtroTurno, setFiltroTurno] = useState<string>('');
@@ -4164,12 +4625,18 @@ export const ProduccionAreaView: React.FC = () => {
   const [filtroMaquina, setFiltroMaquina] = useState<string>('');
   const [filtroBanda, setFiltroBanda] = useState<string>('');
   
-  const [selectedFecha, setSelectedFecha] = useState<string>(() => new Date().toISOString().slice(0, 10));
-  const [rangoInicio, setRangoInicio] = useState<string>(() => new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString().slice(0, 10));
-  const [rangoFin, setRangoFin] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [selectedFecha, setSelectedFecha] = useState<string>(() => todayPlantDate());
+  const [rangoInicio, setRangoInicio] = useState<string>(() => todayPlantDate());
+  const [rangoFin, setRangoFin] = useState<string>(() => todayPlantDate());
   const [operationalData, setOperationalData] = useState<ErpOperationalResponse | null>(null);
+  const [operationalLoading, setOperationalLoading] = useState(backendEnabled);
+  const [operationalError, setOperationalError] = useState<string | null>(null);
 
   const getProductionQueryRange = (): [string, string] => {
+    if (timeframe === 'tiempo_real') {
+      const today = todayPlantDate();
+      return [today, today];
+    }
     if (timeframe === 'rango') return [rangoInicio, rangoFin];
     if (timeframe === 'semana' || timeframe === 'mes') {
       const start = new Date(`${selectedFecha}T00:00:00`);
@@ -4179,15 +4646,30 @@ export const ProduccionAreaView: React.FC = () => {
     return [selectedFecha, selectedFecha];
   };
 
+  const [productionQueryStart, productionQueryEnd] = getProductionQueryRange();
+  const [productionReload, setProductionReload] = useState(0);
+  const productionMatchesQuery = operationalData?.meta.fechaInicio === productionQueryStart
+    && operationalData?.meta.fechaFin === productionQueryEnd;
+
   useEffect(() => {
     if (!backendEnabled) return;
-    const [start, end] = getProductionQueryRange();
     let cancelled = false;
-    dashboardApi.erpOperativo(start, end)
-      .then(data => { if (!cancelled) setOperationalData(data); })
-      .catch(err => console.warn('Produccion por area: ERP operativo fetch failed', err));
+    setOperationalLoading(true);
+    setOperationalError(null);
+    dashboardApi.erpOperativo(productionQueryStart, productionQueryEnd)
+      .then(data => {
+        if (cancelled) return;
+        setOperationalData(data);
+      })
+      .catch(err => {
+        if (!cancelled) {
+          console.warn('Produccion por area: ERP operativo fetch failed', err);
+          setOperationalError('Produccion por Area');
+        }
+      })
+      .finally(() => { if (!cancelled) setOperationalLoading(false); });
     return () => { cancelled = true; };
-  }, [timeframe, selectedFecha, rangoInicio, rangoFin]);
+  }, [productionQueryStart, productionQueryEnd, productionReload]);
 
   // 4. Modal de nuevo registro state
   const [showAddLogModal, setShowAddLogModal] = useState(false);
@@ -4210,6 +4692,7 @@ export const ProduccionAreaView: React.FC = () => {
   const AREA_NAMES: Record<string, string> = {
     'almacen': 'Almacén',
     'inyeccion': 'Inyección',
+    'calidad': 'Calidad',
     'aduana': 'Aduana',
     'banda': 'Banda',
     'embarque': 'Embarque',
@@ -4220,6 +4703,7 @@ export const ProduccionAreaView: React.FC = () => {
   const AREA_COLORS: Record<string, string> = {
     'almacen': '#64748b',
     'inyeccion': '#f59e0b',
+    'calidad': '#a855f7',
     'aduana': '#f43f5e',
     'banda': '#6366f1',
     'embarque': '#10b981',
@@ -4231,7 +4715,8 @@ export const ProduccionAreaView: React.FC = () => {
     const upper = area.toUpperCase();
     if (upper.includes('ALMAC')) return 'almacen';
     if (upper.includes('INYE')) return 'inyeccion';
-    if (upper.includes('ADUANA') || upper.includes('CALIDAD')) return 'aduana';
+    if (upper.includes('CALIDAD')) return 'calidad';
+  if (upper.includes('ADUANA')) return 'aduana';
     if (upper.includes('BANDA')) return 'banda';
     if (upper.includes('EMBAR')) return 'embarque';
     if (upper.includes('FACT') || upper.includes('ENTREGA')) return 'entregas';
@@ -4247,7 +4732,7 @@ export const ProduccionAreaView: React.FC = () => {
 
   const qualityByProductionKey = new Map<string, { reprocesos: number; segundas: number }>();
   for (const q of operationalData?.quality ?? []) {
-    const key = `${q.fecha}|${q.modelo}|${areaKeyFromErp(q.area)}`;
+    const key = `${q.fecha}|${q.lote}|${areaKeyFromErp(q.area)}`;
     const current = qualityByProductionKey.get(key) ?? { reprocesos: 0, segundas: 0 };
     current.reprocesos += q.reproceso;
     current.segundas += q.segundas;
@@ -4256,7 +4741,8 @@ export const ProduccionAreaView: React.FC = () => {
 
   const fdbProductionLogs: HourlyProductionLog[] = (operationalData?.productionHourly ?? []).map((row, index) => {
     const area = areaKeyFromErp(row.area);
-    const q = qualityByProductionKey.get(`${row.fecha}|${row.modelo}|${area}`) ?? { reprocesos: 0, segundas: 0 };
+    const lote = row.lote || row.tarjetaViajera || 'S/Lote';
+    const q = qualityByProductionKey.get(`${row.fecha}|${lote}|${area}`) ?? { reprocesos: 0, segundas: 0 };
     return {
       id: row.id || `fdb_${row.fecha}_${row.hora}_${area}_${index}`,
       tenantId: currentTenant.id,
@@ -4265,6 +4751,8 @@ export const ProduccionAreaView: React.FC = () => {
       turno: turnoFromErp(row.turno),
       area,
       tarjetaViajera: row.tarjetaViajera || 'FDB-AGG',
+      pedido: row.pedido || 'S/Pedido',
+      lote,
       responsable: row.responsable || 'FDB',
       modeloName: row.modelo,
       color: row.color,
@@ -4291,7 +4779,7 @@ export const ProduccionAreaView: React.FC = () => {
 
       const dateStr = log.fecha;
       if (timeframe === 'tiempo_real') {
-        return dateStr === new Date().toISOString().slice(0, 10);
+        return dateStr === todayPlantDate();
       } else if (timeframe === 'dia') {
         return dateStr === selectedFecha;
       } else if (timeframe === 'semana') {
@@ -4346,7 +4834,8 @@ export const ProduccionAreaView: React.FC = () => {
 
   const controlLogsMap = new Map<string, HourlyProductionLog>();
   configuredFilteredLogs.forEach(log => {
-    const key = `${log.fecha}|${log.hora}|${log.turno}|${log.area}`;
+    const loteAgrupado = log.lote || log.tarjetaViajera || 'S/Lote';
+    const key = `${log.fecha}|${log.hora}|${log.turno}|${log.area}|${loteAgrupado}`;
     const current = controlLogsMap.get(key);
     if (current) {
       current.produccionReal += log.produccionReal;
@@ -4357,25 +4846,30 @@ export const ProduccionAreaView: React.FC = () => {
     controlLogsMap.set(key, {
       ...log,
       id: `fdb_hour_${key}`,
-      tarjetaViajera: 'FDB-HORA',
-      responsable: 'FDB',
-      modeloName: 'Consolidado',
-      color: 'Todos'
+      lote: loteAgrupado,
+      pedido: log.pedido || 'S/Pedido',
+      responsable: log.responsable || 'FDB'
     });
   });
   const groupedHourlyLogs = Array.from(controlLogsMap.values()).sort((a, b) =>
     a.fecha.localeCompare(b.fecha) ||
     a.hora.localeCompare(b.hora) ||
-    a.area.localeCompare(b.area)
+    a.area.localeCompare(b.area) ||
+    (a.lote || '').localeCompare(b.lote || '')
   );
 
+  const areaStock = operationalData?.areaStock;
+  const selectedStock = areaStock?.filter(row => activeArea === 'TODAS' || productionArea(row.area) === activeArea);
+  const currentPairs = selectedStock?.length ? selectedStock.reduce((sum, row) => sum + row.pairs, 0) : null;
+
   // Calculate top KPIs
-  const totalRealProduction = configuredFilteredLogs.reduce((sum, l) => sum + l.produccionReal, 0);
-  const totalTargetProduction = groupedHourlyLogs.reduce((sum, l) => sum + l.metaHora, 0);
-  const metaCompliance = totalTargetProduction > 0 ? Math.round((totalRealProduction / totalTargetProduction) * 100) : 0;
+  const productionSummary = summarizeHourlyProduction(configuredFilteredLogs);
+  const totalRealProduction = productionSummary.totalReal;
+  const totalTargetProduction = productionSummary.totalTarget;
+  const metaCompliance = productionSummary.compliance;
   
   // Production average per hour
-  const distinctLoggedCount = groupedHourlyLogs.length || 1;
+  const distinctLoggedCount = new Set(configuredFilteredLogs.map(log => `${log.fecha}|${log.hora}`)).size || 1;
   const avgProductionPerHour = Math.round(totalRealProduction / distinctLoggedCount);
 
   // Best / Worst productive hour segments
@@ -4405,7 +4899,7 @@ export const ProduccionAreaView: React.FC = () => {
   if (worstVal === Infinity) worstHour = 'N/A';
 
   // Unrecorded timeline calculation (Tiempo sin registro)
-  // Check unique hours of selectedDate (defaults to '2026-05-25')
+  // Check unique hours of selectedDate (defaults to today in plant timezone)
   const loggedHoursOfSelectedDay = Array.from(new Set(
     allProductionLogs.filter(l => l.tenantId === currentTenant.id && l.fecha === selectedFecha && (activeArea === 'TODAS' || l.area === activeArea))
         .map(l => l.hora.split(':')[0])
@@ -4414,7 +4908,7 @@ export const ProduccionAreaView: React.FC = () => {
   const tiempoSinRegistroMinutos = unloggedHoursCount * 60;
 
   // Average Efficiency across matching records
-  const avgEfficiency = totalTargetProduction > 0 ? Math.round((totalRealProduction / totalTargetProduction) * 100) : 0;
+  const avgEfficiency = metaCompliance;
 
   // Waste indicators
   const totalReprocesos = configuredFilteredLogs.reduce((sum, l) => sum + l.reprocesos, 0);
@@ -4433,6 +4927,8 @@ export const ProduccionAreaView: React.FC = () => {
       turno: formTurno,
       area: formArea,
       tarjetaViajera: formTarjetaViajera,
+      pedido: formTarjetaViajera || 'Manual',
+      lote: formTarjetaViajera || 'Manual',
       responsable: formResponsable,
       modeloName: formModelo,
       color: formColor,
@@ -4458,41 +4954,25 @@ export const ProduccionAreaView: React.FC = () => {
   };
 
   const handleClearAllFilters = () => {
-    setActiveArea('TODAS');
     setFiltroTurno('');
     setFiltroResponsable('');
     setFiltroModelo('');
     setFiltroColor('');
     setFiltroMaquina('');
     setFiltroBanda('');
-    setSelectedFecha(new Date().toISOString().slice(0, 10));
-    setRangoInicio(new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString().slice(0, 10));
-    setRangoFin(new Date().toISOString().slice(0, 10));
   };
 
   // --- RECHARTS DATA WRAPPERS ---
   
   // 1. Producción por Hora
-  // Map hours chronologically
-  const hoursSorted = Array.from(new Set(groupedHourlyLogs.map(l => l.hora))).sort();
-  const prodHourChartData = hoursSorted.map(h => {
-    const filteredByHour = groupedHourlyLogs.filter(l => l.hora === h);
-    const real = filteredByHour.reduce((sum, l) => sum + l.produccionReal, 0);
-    const meta = filteredByHour.reduce((sum, l) => sum + l.metaHora, 0);
-    return { hour: h, 'Producción': real, 'Meta': meta };
-  });
+  const prodHourChartData = productionSummary.hourly.map(h => ({
+    hour: h.hour, 'Producción': h.real, 'Meta': h.target
+  }));
 
   // 2. Meta vs Real Acumulado
-  let accumulatedReal = 0;
-  let accumulatedMeta = 0;
-  const prodAccumulatedChartData = hoursSorted.map(h => {
-    const filteredByHour = groupedHourlyLogs.filter(l => l.hora === h);
-    const real = filteredByHour.reduce((sum, l) => sum + l.produccionReal, 0);
-    const meta = filteredByHour.reduce((sum, l) => sum + l.metaHora, 0);
-    accumulatedReal += real;
-    accumulatedMeta += meta;
-    return { hour: h, 'Real Acumulado': accumulatedReal, 'Meta Acumulada': accumulatedMeta };
-  });
+  const prodAccumulatedChartData = productionSummary.hourly.map(h => ({
+    hour: h.hour, 'Real Acumulado': h.accumulatedReal, 'Meta Acumulada': h.accumulatedTarget
+  }));
 
   // 3. Producción por Área
   const prodByAreaChartData = Object.entries(AREA_NAMES).map(([key, value]) => {
@@ -4522,41 +5002,16 @@ export const ProduccionAreaView: React.FC = () => {
   })).sort((a, b) => b['Pares'] - a['Pares']).slice(0, 5);
 
   // 6. Eficiencia por Turno
-  const shiftEffMap: Record<string, { real: number; target: number }> = {
-    'MAÑANA': { real: 0, target: 0 },
-    'TARDE': { real: 0, target: 0 },
-    'NOCHE': { real: 0, target: 0 }
-  };
-  groupedHourlyLogs.forEach(l => {
-    if (!shiftEffMap[l.turno]) return;
-    shiftEffMap[l.turno].real += l.produccionReal;
-    shiftEffMap[l.turno].target += l.metaHora;
-  });
-  const efficiencyByShiftChartData = Object.entries(shiftEffMap).map(([shiftName, data]) => ({
+  const efficiencyByShiftChartData = ['MAÑANA', 'TARDE', 'NOCHE'].map(shiftName => ({
     shift: shiftName,
-    'Eficiencia %': data.target > 0 ? Math.round((data.real / data.target) * 100) : 0
+    'Eficiencia %': summarizeHourlyProduction(configuredFilteredLogs.filter(log => log.turno === shiftName)).compliance
   }));
 
   return (
     <div className="space-y-6">
 
-      {/* HEADER SECTION WITH DETAILED METADATA */}
-      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-indigo-400 uppercase tracking-widest font-bold block mb-1">
-            CONTROL DE EFICIENCIA OPERACIONAL POR TURNO Y SUBESTACIÓN
-          </span>
-          <h2 className="text-xl font-black font-sans text-slate-100 uppercase tracking-tight leading-none mb-1 flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-indigo-505 bg-indigo-500 animate-pulse"></span>
-            Monitoreo de Producción y Eficiencia
-          </h2>
-          <p className="text-xs text-slate-400 font-sans">
-            Métricas reales de inyección y terminado, velocidad de m/s en bandas y mermas locales del tenant: <strong className="text-slate-350">{currentTenant.name}</strong>.
-          </p>
-        </div>
-
-        <div className="flex gap-2">
-          {!backendEnabled && can('produccion_area.create_log') && (
+      {!backendEnabled && can('produccion_area.create_log') && (
+        <div className="flex justify-end" data-module-actions>
             <button
               onClick={() => setShowAddLogModal(true)}
               className="flex items-center gap-1.5 px-3.5 py-2 bg-indigo-650 hover:bg-indigo-600 text-slate-950 font-sans font-extrabold rounded-lg text-xs tracking-wide transition cursor-pointer"
@@ -4564,18 +5019,12 @@ export const ProduccionAreaView: React.FC = () => {
               <PlusCircle className="w-4 h-4 text-slate-950" />
               Registrar Log Horario
             </button>
-          )}
-          {backendEnabled && (
-            <span className="px-3.5 py-2 bg-slate-950 border border-slate-800 rounded-lg text-[10px] text-slate-400 font-mono font-bold uppercase">
-              FDB automático
-            </span>
-          )}
         </div>
-      </div>
+      )}
 
       {/* 7. VISTA HISTÓRICA TIMELINE SELECTOR CONTROLS */}
-      <div className="flex bg-slate-950 border border-slate-900 p-2 rounded-xl justify-between items-center flex-wrap gap-3">
-        <div className="flex bg-slate-900 p-1 rounded-lg gap-1 border border-slate-850">
+      <div data-production-periods className="flex bg-slate-950 border border-slate-900 p-2 rounded-xl justify-between items-center flex-wrap gap-3">
+        <div className="flex min-w-0 flex-wrap bg-slate-900 p-1 rounded-lg gap-1 border border-slate-850">
           {(['tiempo_real', 'dia', 'semana', 'mes', 'rango'] as const).map(option => (
             <button
               key={option}
@@ -4595,7 +5044,7 @@ export const ProduccionAreaView: React.FC = () => {
         </div>
 
         {/* Dynamic Context Settings for Time Selectors based on picked choice */}
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="ml-auto flex min-w-0 items-center justify-end gap-2 flex-wrap">
           {timeframe === 'dia' && (
             <div className="flex items-center gap-1.5 bg-slate-900 px-3 py-1.5 rounded-lg border border-slate-800">
               <span className="text-[10px] font-mono text-slate-500 uppercase font-bold">FECHA:</span>
@@ -4611,7 +5060,7 @@ export const ProduccionAreaView: React.FC = () => {
           {timeframe === 'tiempo_real' && (
             <div className="flex items-center gap-2 text-xs text-indigo-400 font-bold bg-indigo-950/20 px-3 py-1.5 rounded-lg border border-indigo-900/40 font-mono animate-pulse">
               <span className="w-1.5 h-1.5 rounded-full bg-indigo-500"></span>
-              LIVE FEED • MONITOREO EN CURSO (HOY: {new Date().toISOString().slice(0, 10)})
+              LIVE FEED • MONITOREO EN CURSO (HOY: {todayPlantDate()})
             </div>
           )}
 
@@ -4634,11 +5083,7 @@ export const ProduccionAreaView: React.FC = () => {
             </div>
           )}
 
-          {(timeframe === 'semana' || timeframe === 'mes') && (
-            <div className="text-[10px] font-mono text-slate-500 italic">
-              * Calculado a partir de la fecha de anclaje: {selectedFecha}
-            </div>
-          )}
+          <AreaProjection />
         </div>
       </div>
 
@@ -4650,7 +5095,7 @@ export const ProduccionAreaView: React.FC = () => {
             onClick={() => setActiveArea('TODAS')}
             className={`flex-1 min-w-[100px] text-center py-2.5 px-3 rounded-lg text-xs font-bold font-sans uppercase tracking-tight transition cursor-pointer ${
               activeArea === 'TODAS'
-                ? 'bg-slate-850 text-white ring-1 ring-slate-700 shadow-md font-extrabold'
+                ? 'bg-slate-850 text-slate-200 ring-1 ring-slate-700 shadow-md font-extrabold'
                 : 'text-slate-450 hover:bg-slate-900/60 hover:text-slate-200'
             }`}
           >
@@ -4665,7 +5110,7 @@ export const ProduccionAreaView: React.FC = () => {
                 onClick={() => setActiveArea(key as any)}
                 className={`flex-1 min-w-[110px] text-center py-2.5 px-3 rounded-lg text-xs font-bold font-sans uppercase tracking-tight transition flex items-center justify-center gap-1.5 cursor-pointer ${
                   isSelected
-                    ? 'bg-slate-800 text-white ring-1 ring-slate-700 shadow-md font-black'
+                    ? 'bg-slate-800 text-slate-200 ring-1 ring-slate-700 shadow-md font-black'
                     : 'text-slate-450 hover:bg-slate-900/60 hover:text-slate-200'
                 }`}
               >
@@ -4678,22 +5123,13 @@ export const ProduccionAreaView: React.FC = () => {
       </div>
 
       {/* 1. FILTROS SUPERIORES COMPLETO */}
-      <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-900 pb-3">
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-indigo-500" />
-            <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider">
-              Consola Operativa de Filtrado Avanzado
-            </h3>
-          </div>
-          <button
-            onClick={handleClearAllFilters}
-            className="text-[10px] bg-slate-905 bg-slate-900 hover:bg-slate-850 px-2 py-1 text-slate-400 hover:text-white border border-slate-850 rounded font-mono transition inline-flex items-center gap-1 cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3" />
-            Limpiar Filtros
-          </button>
-        </div>
+      <CompactFilterPanel
+        id="produccion-area-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={handleClearAllFilters}
+        summary={filterSummary([filtroTurno, filtroResponsable, filtroModelo, filtroColor, filtroMaquina, filtroBanda], 'Todos')}
+      >
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
           
@@ -4790,19 +5226,52 @@ export const ProduccionAreaView: React.FC = () => {
           </div>
 
         </div>
-      </div>
+      </CompactFilterPanel>
 
+      <p className="text-xs text-slate-400">
+        La producción se contabiliza cuando el lote sale del área hacia la siguiente etapa.
+        Las entradas al área no cuentan como producción terminada.
+      </p>
+
+      {backendEnabled && operationalError ? (
+        <div role="alert" className="p-4 bg-slate-900 border border-rose-500/30 rounded-xl text-sm text-slate-300 space-y-3">
+          <p>No se pudieron cargar los datos del período seleccionado. Vuelve a intentar la consulta.</p>
+          <button
+            onClick={() => setProductionReload(value => value + 1)}
+            className="px-3 py-2 rounded-lg bg-indigo-600 text-white font-bold cursor-pointer"
+          >
+            Reintentar carga
+          </button>
+        </div>
+      ) : backendEnabled && (operationalLoading || !productionMatchesQuery) ? (
+        <div role="status" aria-live="polite" className="p-6 bg-slate-900 border border-slate-800 rounded-xl text-sm text-slate-300">
+          Cargando producción del período seleccionado…
+        </div>
+      ) : (
+      <div className="space-y-6">
+      <section aria-label="Existencias actuales por área" className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div><h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Cantidad de pares</h2><p className="mt-1 text-xs text-slate-500">Actualmente en {activeArea === 'TODAS' ? 'las áreas productivas' : AREA_NAMES[activeArea]} · Independiente de los filtros de producción</p></div>
+          <strong className="font-mono text-3xl text-cyan-400">{currentPairs === null ? '—' : currentPairs.toLocaleString('es-MX')}</strong>
+        </div>
+        <p className="mt-2 text-[11px] text-slate-500">Corte BigZap: {operationalData?.meta.lastSync ? new Date(operationalData.meta.lastSync).toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }) : 'No disponible'} · Tarjetas actuales sin canceladas</p>
+        {activeArea === 'TODAS' && <div className="mt-3 grid grid-cols-2 gap-x-6 sm:grid-cols-4">{Object.entries(AREA_NAMES).map(([key, label]) => {
+          const row = areaStock?.find(item => productionArea(item.area) === key);
+          return <div key={key} className="flex justify-between gap-2 border-t border-slate-800 py-2 text-xs"><span className="text-slate-400">{label}</span><strong className="font-mono text-slate-200">{row ? row.pairs.toLocaleString('es-MX') : '—'}</strong></div>;
+        })}</div>}
+        {!areaStock && <p className="mt-2 text-xs text-amber-400">El conteo actual por área no está disponible en este servidor.</p>}
+      </section>
       {/* 2. KPIS OPERATIVOS SUPERIORES */}
       <div className="w-full grid grid-cols-[repeat(auto-fit,minmax(130px,1fr))] gap-3">
         
         <div className="p-3 bg-slate-950 border border-slate-905 border-slate-900 rounded-lg space-y-1 shadow-lg">
           <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            Producción Total
+            {activeArea === 'TODAS' ? 'Movimientos entre áreas' : 'Producción del área'}
           </span>
           <div className="text-lg font-bold font-mono text-cyan-400">
             {totalRealProduction.toLocaleString()}
           </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Pares fabricados</span>
+          <span className="text-[9px] font-mono text-slate-550 block">{activeArea === 'TODAS' ? 'Movimientos de pares entre áreas' : 'Pares con salida del área'}</span>
         </div>
 
         <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
@@ -4812,7 +5281,7 @@ export const ProduccionAreaView: React.FC = () => {
           <div className="text-lg font-bold font-mono text-slate-350">
             {totalTargetProduction.toLocaleString()}
           </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Meta esperada</span>
+          <span className="text-[9px] font-mono text-slate-550 block">Una meta por área y hora con registros</span>
         </div>
 
         <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
@@ -4832,7 +5301,7 @@ export const ProduccionAreaView: React.FC = () => {
           <div className="text-lg font-bold font-mono text-slate-200">
             {avgProductionPerHour.toLocaleString()}
           </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Pares de ritmo</span>
+          <span className="text-[9px] font-mono text-slate-550 block">Promedio por hora con registros</span>
         </div>
 
         <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
@@ -4870,7 +5339,7 @@ export const ProduccionAreaView: React.FC = () => {
             Reprocesos
           </span>
           <div className="text-lg font-bold font-mono text-rose-400">
-            {totalReprocesos.toLocaleString()}
+            {nonZeroNumber(totalReprocesos)}
           </div>
           <span className="text-[9px] font-mono text-red-500 block">Pares a repasar</span>
         </div>
@@ -4880,7 +5349,7 @@ export const ProduccionAreaView: React.FC = () => {
             Salidas / 2das
           </span>
           <div className="text-lg font-bold font-mono text-amber-400">
-            {totalSegundas.toLocaleString()}
+            {nonZeroNumber(totalSegundas)}
           </div>
           <span className="text-[9px] font-mono text-amber-550 block">Menor especificación</span>
         </div>
@@ -4888,19 +5357,19 @@ export const ProduccionAreaView: React.FC = () => {
       </div>
 
       {/* 4. GRAFICAS RECHARTS COMPLETO (6 GRÁFICAS REQUERIDAS) */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
 
         {/* Gráfica 1: Producción por Hora */}
         <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl">
           <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
-            📊 Producción Real vs Meta por Hora
+            📊 Salidas registradas vs Meta por Hora
           </h3>
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-none">
             Eficiencia instantánea del calzado comparada con la capacidad nominal.
           </p>
-          <div className="h-56 overflow-x-auto">
+          <div className="h-[260px] overflow-x-auto">
             {prodHourChartData.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-[10px] text-slate-600 font-mono">SIN DATOS OPERATIVOS</div>
+              <div className="h-full flex items-center justify-center text-[10px] text-slate-600 font-mono">SIN SALIDAS PARA LOS FILTROS SELECCIONADOS</div>
             ) : (
               <div className="w-full min-w-[420px] h-full">
               <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
@@ -4908,7 +5377,7 @@ export const ProduccionAreaView: React.FC = () => {
                   <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                   <RechartsXAxis dataKey="hour" stroke="#64748b" style={{ fontSize: '8px' }} />
                   <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                  <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', borderRadius: '4px', fontSize: '10px' }} />
+                  <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
                   <RechartsLegend wrapperStyle={{ fontSize: '8px', paddingTop: '5px' }} />
                   <RechartsBar dataKey="Producción" fill="#a855f7" name="Real" />
                   <RechartsBar dataKey="Meta" fill="#3b82f6" name="Meta Target" />
@@ -4927,9 +5396,9 @@ export const ProduccionAreaView: React.FC = () => {
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-none">
             Análisis de las pendientes de manufactura y desfases en volumen.
           </p>
-          <div className="h-56 overflow-x-auto">
+          <div className="h-[260px] overflow-x-auto">
             {prodAccumulatedChartData.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-[10px] text-slate-600 font-mono">SIN DATOS OPERATIVOS</div>
+              <div className="h-full flex items-center justify-center text-[10px] text-slate-600 font-mono">SIN SALIDAS PARA LOS FILTROS SELECCIONADOS</div>
             ) : (
               <div className="w-full min-w-[420px] h-full">
               <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
@@ -4937,7 +5406,7 @@ export const ProduccionAreaView: React.FC = () => {
                   <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                   <RechartsXAxis dataKey="hour" stroke="#64748b" style={{ fontSize: '8px' }} />
                   <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                  <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', borderRadius: '4px', fontSize: '10px' }} />
+                  <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
                   <RechartsLegend wrapperStyle={{ fontSize: '8px', paddingTop: '5px' }} />
                   <RechartsLine type="monotone" dataKey="Real Acumulado" stroke="#10b981" strokeWidth={3} dot={{ r: 2 }} />
                   <RechartsLine type="monotone" dataKey="Meta Acumulada" stroke="#f59e0b" strokeWidth={2} strokeDasharray="4 4" dot={{ r: 1 }} />
@@ -4956,21 +5425,21 @@ export const ProduccionAreaView: React.FC = () => {
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-none">
             Carga de manufactura real consolidada por subestación técnica.
           </p>
-          <div className="h-56 overflow-x-auto">
+          <div className="h-[260px] overflow-x-auto">
             <div className="w-full min-w-[420px] h-full">
             <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
               <RechartsBarChart data={prodByAreaChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                 <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <RechartsXAxis dataKey="name" stroke="#64748b" style={{ fontSize: '8px' }} />
                 <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', borderRadius: '4px', fontSize: '10px' }} />
+                <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
                 <RechartsBar dataKey="Pares" fill="#e11d48">
                   {prodByAreaChartData.map((entry, index) => {
                     // Match area keys
                     const keys = Object.keys(AREA_NAMES);
                     const specificKey = keys[index] || 'almacen';
                     const color = AREA_COLORS[specificKey] || '#e11d48';
-                    return <RechartsBar key={`cell-${index}`} fill={color} />;
+                    return <RechartsCell key={`cell-${entry.name}`} fill={color} />;
                   })}
                 </RechartsBar>
               </RechartsBarChart>
@@ -4987,7 +5456,7 @@ export const ProduccionAreaView: React.FC = () => {
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-none">
             Distribución por molde registrada en FDB/OCR.
           </p>
-          <div className="h-56 overflow-x-auto">
+          <div className="h-[260px] overflow-x-auto">
             {prodByModelChartData.length === 0 ? (
               <div className="h-full flex items-center justify-center text-[10px] text-slate-600 font-mono">SIN REGISTROS</div>
             ) : (
@@ -4997,7 +5466,7 @@ export const ProduccionAreaView: React.FC = () => {
                   <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                   <RechartsXAxis dataKey="name" stroke="#64748b" style={{ fontSize: '8px' }} />
                   <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                  <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', borderRadius: '4px', fontSize: '10px' }} />
+                  <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
                   <RechartsBar dataKey="Pares" fill="#f59e0b" radius={[4, 4, 0, 0]} />
                 </RechartsBarChart>
               </RechartsResponsiveContainer>
@@ -5014,18 +5483,18 @@ export const ProduccionAreaView: React.FC = () => {
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-none">
             Análisis de rendimiento entre Mañana, Tarde y Noche.
           </p>
-          <div className="h-56 overflow-x-auto">
+          <div className="h-[260px] overflow-x-auto">
             <div className="w-full min-w-[360px] h-full">
             <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
               <RechartsBarChart data={efficiencyByShiftChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                 <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <RechartsXAxis dataKey="shift" stroke="#64748b" style={{ fontSize: '8px' }} />
                 <RechartsYAxis domain={[0, 100]} stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', borderRadius: '4px', fontSize: '10px' }} />
+                <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
                 <RechartsBar dataKey="Eficiencia %" fill="#06b6d4" radius={[4, 4, 0, 0]}>
                   {efficiencyByShiftChartData.map((entry, index) => {
                     const colorsList = ['#38bdf8', '#818cf8', '#c084fc'];
-                    return <RechartsBar key={`cell-${index}`} fill={colorsList[index % colorsList.length]} />;
+                    return <RechartsCell key={`cell-${entry.shift}`} fill={colorsList[index % colorsList.length]} />;
                   })}
                 </RechartsBar>
               </RechartsBarChart>
@@ -5047,17 +5516,20 @@ export const ProduccionAreaView: React.FC = () => {
             </h3>
           </div>
           <span className="text-[10px] font-mono text-slate-500 uppercase font-bold">
-            Mostrando {groupedHourlyLogs.length} cortes consolidados por área/hora
+            Mostrando {groupedHourlyLogs.length} cortes consolidados por área/hora/lote
           </span>
         </div>
 
         {/* Table View */}
         <div className="overflow-x-auto border border-slate-900 rounded-lg scrollbar-thin">
+          <PaginatedTable<(typeof groupedHourlyLogs)[number]> data={groupedHourlyLogs}>
+            {pageRows => (
           <table className="w-full text-left border-collapse select-none">
             <thead>
               <tr className="bg-slate-900 border-b border-slate-800 text-[10px] font-mono text-slate-400 uppercase tracking-wider leading-none">
                 <th className="py-3 px-3 font-bold">Fecha</th>
-                <th className="py-3 px-3 font-bold">Origen</th>
+                <th className="py-3 px-3 font-bold">Pedido</th>
+                <th className="py-3 px-3 font-bold">Lote agrupado</th>
                 <th className="py-3 px-3 font-bold">Hora segment</th>
                 <th className="py-3 px-3 font-bold">Turno</th>
                 <th className="py-3 px-3 font-bold">Estación/Área</th>
@@ -5074,12 +5546,12 @@ export const ProduccionAreaView: React.FC = () => {
             <tbody className="divide-y divide-slate-900 text-[11px] font-mono">
               {groupedHourlyLogs.length === 0 ? (
                 <tr>
-                  <td colSpan={13} className="py-12 text-center text-slate-500 text-xs">
-                    ⚠️ No se encontraron registros de producción para esta área en los plazos indicados.
+                  <td colSpan={14} className="py-12 text-center text-slate-500 text-xs">
+                    No hay salidas registradas para esta área en el período y los filtros seleccionados.
                   </td>
                 </tr>
               ) : (
-                groupedHourlyLogs.map((log) => {
+                pageRows.map((log) => {
                   const diff = log.produccionReal - log.metaHora;
                   const eff = log.metaHora > 0 ? Math.round((log.produccionReal / log.metaHora) * 100) : 0;
                   
@@ -5097,7 +5569,8 @@ export const ProduccionAreaView: React.FC = () => {
                   return (
                     <tr key={log.id} className="hover:bg-slate-900/40 transition">
                       <td className="py-3 px-3 text-slate-450">{log.fecha}</td>
-                      <td className="py-3 px-3 text-cyan-400 font-bold">{log.tarjetaViajera || 'TV-S/R'}</td>
+                      <td className="py-3 px-3 text-cyan-400 font-bold">{log.pedido || 'S/Pedido'}</td>
+                      <td className="py-3 px-3 text-slate-300 font-bold">{loteDisplay(log.lote) || 'S/Lote'}</td>
                       <td className="py-3 px-3 font-bold text-cyan-400">{log.hora}</td>
                       <td className="py-3 px-3 text-slate-300 font-semibold">{log.turno}</td>
                       <td className="py-3 px-3 font-bold">
@@ -5136,9 +5609,14 @@ export const ProduccionAreaView: React.FC = () => {
               )}
             </tbody>
           </table>
+            )}
+          </PaginatedTable>
         </div>
 
       </div>
+
+      </div>
+      )}
 
       {/* REGISTRY SLIDE OUT / MODAL FORM */}
       {showAddLogModal && (
@@ -5224,9 +5702,9 @@ export const ProduccionAreaView: React.FC = () => {
                   </select>
                 </div>
 
-                {/* Responsable */}
+                {/* Pedido */}
                 <div className="col-span-2 space-y-1">
-                  <label className="text-[10px] font-mono uppercase font-bold text-slate-400 block">Tarjeta Viajera</label>
+                  <label className="text-[10px] font-mono uppercase font-bold text-slate-400 block">Pedido</label>
                   <input
                     type="text"
                     required
@@ -5403,13 +5881,30 @@ export const ProduccionAreaView: React.FC = () => {
 
 type ModelPerformanceLog = ModelPerformanceRow;
 
+const baseModelName = (value: string): string => {
+  const model = value.trim();
+  if (!model) return 'S/Modelo';
+  if (/^s\/modelo$/i.test(model)) return 'S/Modelo';
+
+  const base = model.split(/\s+/)[0];
+  return base.charAt(0).toUpperCase() + base.slice(1).toLowerCase();
+};
+
 export const ModelosProductosView: React.FC = () => {
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const { currentTenant, addAuditLog } = useDashboard();
 
   const [performanceLogs, setPerformanceLogs] = useState<ModelPerformanceLog[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<Array<Record<string, unknown>>>([]);
+  const [qualityAvailable, setQualityAvailable] = useState(false);
+  const [performanceLoading, setPerformanceLoading] = useState(backendEnabled);
+  const [performanceError, setPerformanceError] = useState<string | null>(null);
+  // Distingue la carga inicial del módulo (pantalla completa) de recargas por
+  // cambio de filtro/fecha (no deben desmontar la consola de filtros).
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(!backendEnabled);
 
   // Track selected model for detail view (Master-Detail)
-  const [selectedProductModel, setSelectedProductModel] = useState<string>('');
+  const [requestedProductModel, setSelectedProductModel] = useState<string>('');
   const [aiInsightsGenerated, setAiInsightsGenerated] = useState(false);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiInsights, setAiInsights] = useState<{ tag: string; tone: 'rose' | 'amber' | 'indigo'; text: string }[] | null>(null);
@@ -5419,27 +5914,44 @@ export const ModelosProductosView: React.FC = () => {
   const [filtroModelo, setFiltroModelo] = useState<string>('');
   const [filtroColor, setFiltroColor] = useState<string>('');
   const [filtroCliente, setFiltroCliente] = useState<string>('');
-  const [filtroFecha, setFiltroFecha] = useState<string>('');
-  const [filtroRangoInicio, setFiltroRangoInicio] = useState<string>(() => new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString().slice(0, 10));
-  const [filtroRangoFin, setFiltroRangoFin] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [filtroRangoInicio, setFiltroRangoInicio] = useState<string>(() => monthStart());
+  const [filtroRangoFin, setFiltroRangoFin] = useState<string>(() => monthEnd());
   const [filtroEtapa, setFiltroEtapa] = useState<string>('');
   const [filtroArea, setFiltroArea] = useState<string>('');
   const [filtroEstatus, setFiltroEstatus] = useState<string>('');
 
   useEffect(() => {
     setPerformanceLogs([]);
+    setHasLoadedOnce(!backendEnabled);
   }, [currentTenant.id]);
 
   useEffect(() => {
     if (!backendEnabled) return;
     let cancelled = false;
-    const start = filtroFecha || filtroRangoInicio;
-    const end = filtroFecha || filtroRangoFin;
+    const start = filtroRangoInicio;
+    const end = filtroRangoFin;
+    setPerformanceLoading(true);
+    setPerformanceError(null);
     dashboardApi.erpOperativo(start, end)
-      .then(data => { if (!cancelled) setPerformanceLogs(data.models); })
-      .catch(err => console.warn('Modelos: ERP operativo fetch failed', err));
+      .then(data => {
+        if (!cancelled) {
+          setPerformanceLogs(data.models.map(row => ({
+            ...row,
+            modeloName: baseModelName(row.modeloName)
+          })));
+          setModelCatalog(data.catalogs.models);
+          setQualityAvailable(data.meta.qualityAvailable);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) {
+          console.warn('Modelos: ERP operativo fetch failed', err);
+          setPerformanceError('Modelos y Productos');
+        }
+      })
+      .finally(() => { if (!cancelled) { setPerformanceLoading(false); setHasLoadedOnce(true); } });
     return () => { cancelled = true; };
-  }, [currentTenant.id, filtroFecha, filtroRangoInicio, filtroRangoFin]);
+  }, [currentTenant.id, filtroRangoInicio, filtroRangoFin]);
 
   const uniqueModels = Array.from(new Set(performanceLogs.map(l => l.modeloName))).filter(Boolean) as string[];
   const uniqueColors = Array.from(new Set(performanceLogs.map(l => l.color))).filter(Boolean) as string[];
@@ -5452,7 +5964,6 @@ export const ModelosProductosView: React.FC = () => {
     if (filtroModelo && log.modeloName !== filtroModelo) return false;
     if (filtroColor && log.color !== filtroColor) return false;
     if (filtroCliente && log.cliente !== filtroCliente) return false;
-    if (filtroFecha && log.fecha !== filtroFecha) return false;
     if (filtroRangoInicio && log.fecha < filtroRangoInicio) return false;
     if (filtroRangoFin && log.fecha > filtroRangoFin) return false;
     if (filtroEtapa && log.etapaActiva !== filtroEtapa) return false;
@@ -5461,6 +5972,12 @@ export const ModelosProductosView: React.FC = () => {
 
     return true;
   });
+
+  useEffect(() => {
+    setAiInsights(null);
+    setAiSummary('');
+    setAiInsightsGenerated(false);
+  }, [performanceLogs, filtroModelo, filtroColor, filtroCliente, filtroArea, filtroEstatus]);
 
   // Calculate dynamic OEE and compliance KPIs based on filters
   const totalPares = filteredRecords.reduce((sum, l) => sum + l.paresProducidos, 0);
@@ -5476,6 +5993,7 @@ export const ModelosProductosView: React.FC = () => {
     defectuosos: number;
     segundas: number;
     reprocesos: number;
+    pedidos: number;
     leadTimeSum: number;
     leadTimeWeight: number;
     timeInySum: number;
@@ -5487,6 +6005,7 @@ export const ModelosProductosView: React.FC = () => {
     count: number;
     entregasCumplidas: number;
     entregasTotal: number;
+    paresPorTalla: Record<string, number>;
   }> = {};
 
   filteredRecords.forEach(l => {
@@ -5498,6 +6017,7 @@ export const ModelosProductosView: React.FC = () => {
         defectuosos: 0,
         segundas: 0,
         reprocesos: 0,
+        pedidos: 0,
         leadTimeSum: 0,
         leadTimeWeight: 0,
         timeInySum: 0,
@@ -5509,6 +6029,7 @@ export const ModelosProductosView: React.FC = () => {
         count: 0,
         entregasCumplidas: 0,
         entregasTotal: 0
+        ,paresPorTalla: {}
       };
     }
     const ms = modelSummaries[l.modeloName];
@@ -5518,29 +6039,40 @@ export const ModelosProductosView: React.FC = () => {
     ms.defectuosos += l.paresDefectuosos;
     ms.segundas += l.paresSegundas;
     ms.reprocesos += l.paresReprocesos;
+    ms.pedidos += l.pedidos ?? l.lotes ?? 0;
     if (l.leadTimeHours > 0) {
       ms.leadTimeSum += l.leadTimeHours * weight;
       ms.leadTimeWeight += weight;
     }
-    if (l.tiempoInyeccionMins > 0) {
-      ms.timeInySum += l.tiempoInyeccionMins * weight;
-      ms.timeInyWeight += weight;
+    const weightIny = l.muestrasInyeccion ?? (l.tiempoInyeccionMins > 0 ? weight : 0);
+    if (weightIny > 0) {
+      ms.timeInySum += l.tiempoInyeccionMins * weightIny;
+      ms.timeInyWeight += weightIny;
     }
-    if (l.tiempoEstabilizacionMins > 0) {
-      ms.timeEstSum += l.tiempoEstabilizacionMins * weight;
-      ms.timeEstWeight += weight;
+    const weightEst = l.muestrasAduana ?? (l.tiempoEstabilizacionMins > 0 ? weight : 0);
+    if (weightEst > 0) {
+      ms.timeEstSum += l.tiempoEstabilizacionMins * weightEst;
+      ms.timeEstWeight += weightEst;
     }
-    if (l.tiempoBandaMins > 0) {
-      ms.timeBndSum += l.tiempoBandaMins * weight;
-      ms.timeBndWeight += weight;
+    const weightBnd = l.muestrasBanda ?? (l.tiempoBandaMins > 0 ? weight : 0);
+    if (weightBnd > 0) {
+      ms.timeBndSum += l.tiempoBandaMins * weightBnd;
+      ms.timeBndWeight += weightBnd;
     }
     ms.count += 1;
     ms.entregasCumplidas += l.entregasCumplidas || 0;
     ms.entregasTotal += l.entregasTotal || 0;
+    Object.entries(l.paresPorTalla || {}).forEach(([talla, pares]) => {
+      ms.paresPorTalla[talla] = (ms.paresPorTalla[talla] || 0) + Number(pares || 0);
+    });
   });
 
   const summariesList = Object.values(modelSummaries);
-  const avgLeadTime = (m: typeof summariesList[number]) => m.leadTimeWeight > 0 ? m.leadTimeSum / m.leadTimeWeight : 0;
+  const selectedProductModel = summariesList.some(model => model.name === requestedProductModel)
+    ? requestedProductModel : summariesList[0]?.name || '';
+
+  const avgLeadTime = (m: typeof summariesList[number]) => (avgInyTime(m) + avgEstTime(m) + avgBndTime(m)) / 60;
+  const avgLeadTimeDays = (m: typeof summariesList[number]) => avgLeadTime(m) / 24;
   const avgInyTime = (m: typeof summariesList[number]) => m.timeInyWeight > 0 ? m.timeInySum / m.timeInyWeight : 0;
   const avgEstTime = (m: typeof summariesList[number]) => m.timeEstWeight > 0 ? m.timeEstSum / m.timeEstWeight : 0;
   const avgBndTime = (m: typeof summariesList[number]) => m.timeBndWeight > 0 ? m.timeBndSum / m.timeBndWeight : 0;
@@ -5549,12 +6081,15 @@ export const ModelosProductosView: React.FC = () => {
 
   // KPI calculations
   const totalModelosActivos = summariesList.length;
+  const totalPedidosModelo = summariesList.reduce((sum, m) => sum + (m.pedidos || m.lotes || 0), 0);
+  const pctParesSegunda = totalPares > 0 ? Number(((totalSegundas / totalPares) * 100).toFixed(1)) : 0;
+  const hasModeloFilter = Boolean(filtroModelo);
 
   // 1. Modelo Más Producido
   const sortedByVol = [...summariesList].sort((a, b) => b.producido - a.producido);
   const modeloMasProducido = sortedByVol[0]?.name || 'Ninguno';
 
-  // 2. Modelo con Mayor Eficiencia (OEE based on lowest defect rate + compliance)
+  // 2. Modelo con Menor tasa de defecto (OEE based on lowest defect rate + compliance)
   const sortedByEff = [...summariesList].sort((a, b) => {
     const aRate = a.producido > 0 ? (a.defectuosos / a.producido) : 1;
     const bRate = b.producido > 0 ? (b.defectuosos / b.producido) : 1;
@@ -5570,17 +6105,17 @@ export const ModelosProductosView: React.FC = () => {
   });
   const modeloMayorDefectivo = sortedByDefRate[0]?.name || 'Ninguno';
 
-  // 4. Modelo con Mayor Lead Time Promedio
+  // 4. Modelo con Mayor Tiempo registrado
   const sortedByLeadTime = [...summariesList].sort((a, b) => {
     return avgLeadTime(b) - avgLeadTime(a);
   });
   const modeloMayorLeadTime = sortedByLeadTime[0]?.name || 'Ninguno';
 
-  // 5. Modelo con Mejor Cumplimiento de Entrega
-  const sortedByCompliance = [...summariesList].sort((a, b) => {
+  // 5. Modelo con Mejor Cumplimiento a Embarque
+  const sortedByCompliance = summariesList.filter(model => model.entregasTotal > 0).sort((a, b) => {
     return modelCompliance(b) - modelCompliance(a);
   });
-  const modeloMejorCumplimiento = sortedByCompliance[0]?.name || 'Ninguno';
+  const modeloMejorCumplimiento = sortedByCompliance[0]?.name || 'N/D';
   const totalEntregasCumplidas = summariesList.reduce((sum, m) => sum + m.entregasCumplidas, 0);
   const totalEntregas = summariesList.reduce((sum, m) => sum + m.entregasTotal, 0);
   const cumplimientoPromedioPedido = summariesList.length > 0
@@ -5616,17 +6151,19 @@ export const ModelosProductosView: React.FC = () => {
       })[0];
     const dlRate = defectLeader.producido > 0 ? (defectLeader.defectuosos / defectLeader.producido) * 100 : 0;
     const dlShare = totalDefectos > 0 ? Math.round((defectLeader.defectuosos / totalDefectos) * 100) : 0;
-    const calidadText = dlRate > 0
+    const calidadText = !qualityAvailable
+      ? 'Calidad no disponible en FDB: los movimientos actuales solo contienen calidad 1.'
+      : dlRate > 0
       ? `${defectLeader.name} presenta la mayor tasa de defecto (${dlRate.toFixed(1)}%) con ${defectLeader.defectuosos.toLocaleString()} pares afectados — ${dlShare}% de la merma total (${totalDefectos.toLocaleString()} pares). Priorizar inspección en banda/terminado.`
       : `Sin defectos registrados en el corte filtrado: ${totalPares.toLocaleString()} pares producidos limpios en ${summariesList.length} modelo(s).`;
 
-    // 2. Lead times: modelo con mayor tiempo de estabilización promedio
+    // 2. Lead times: modelo con mayor tiempo de Aduana promedio
     const stbLeader = summariesList.slice().sort((a, b) => avgEstTime(b) - avgEstTime(a))[0];
     const stbAvg = Math.round(avgEstTime(stbLeader));
-    const ltAvg = avgLeadTime(stbLeader).toFixed(1);
+    const ltAvg = avgLeadTimeDays(stbLeader).toFixed(1);
     const compStb = modelCompliance(stbLeader);
-    const leadText = `${stbLeader.name} acumula el mayor tiempo de estabilización promedio (${stbAvg} min) y un lead time de ${ltAvg} h por corrida` +
-      (compStb >= 80 ? `, aunque mantiene buen cumplimiento (${compStb}%). Revisar capacidad del túnel de estabilización.` : ` con cumplimiento de ${compStb}%. Cuello de botella probable en estabilización.`);
+    const leadText = stbLeader.timeEstWeight === 0 ? 'Sin mediciones de permanencia en Aduana para este período.' : `${stbLeader.name} acumula el mayor tiempo de Aduana promedio (${stbAvg} min) y una suma de permanencias medias de ${ltAvg} días` +
+      (compStb >= 80 ? `, aunque mantiene buen cumplimiento (${compStb}%). Revisar permanencia en Aduana.` : ` con cumplimiento de ${compStb}%. Revisar las transiciones registradas en Aduana.`);
 
     // 3. Volumen y cumplimiento: líder de volumen + rezagado en entregas
     const top = sortedByVol[0];
@@ -5642,22 +6179,16 @@ export const ModelosProductosView: React.FC = () => {
         { tag: 'Lead Timings Planta', tone: 'amber', text: leadText },
         { tag: 'Volumen & Cumplimiento', tone: 'indigo', text: volText }
       ],
-      summary: `Diagnóstico sobre ${filteredRecords.length} registros / ${summariesList.length} modelos: ${modeloMasProducido} lidera volumen, ${modeloMayorDefectivo} concentra defecto y el cumplimiento promedio por pedido es ${cumplimientoPromedioPedido}%.`
+      summary: `Diagnóstico sobre ${filteredRecords.length} registros / ${summariesList.length} modelos: ${modeloMasProducido} lidera volumen, ${qualityAvailable ? `${modeloMayorDefectivo} concentra defecto` : 'calidad sin medición disponible'} y el cumplimiento promedio por pedido es ${cumplimientoPromedioPedido}%.`
     };
   };
 
   const handleGenerateInsights = () => {
-    setAiGenerating(true);
-    setAiInsightsGenerated(false);
-    // Pequeño retardo para reflejar el procesamiento del diagnóstico.
-    setTimeout(() => {
-      const { insights, summary } = buildAiInsights();
-      setAiInsights(insights);
-      setAiSummary(summary);
-      setAiInsightsGenerated(true);
-      setAiGenerating(false);
-      addAuditLog('MODELOS', 'AI_INSIGHTS_GENERATED', `Insights AI generados con ${filteredRecords.length} registros filtrados`);
-    }, 650);
+    const { insights, summary } = buildAiInsights();
+    setAiInsights(insights);
+    setAiSummary(summary);
+    setAiInsightsGenerated(true);
+    addAuditLog('MODELOS', 'AI_INSIGHTS_GENERATED', `Diagnóstico generado con ${filteredRecords.length} registros filtrados`);
   };
 
   const AI_TONE_CLASSES: Record<'rose' | 'amber' | 'indigo', { wrap: string; tag: string }> = {
@@ -5667,29 +6198,59 @@ export const ModelosProductosView: React.FC = () => {
   };
   // Tarjetas a mostrar: las generadas dinámicamente o las plantillas por defecto.
   const aiCards = aiInsights ?? [
-    { tag: 'Calidad & Terminado', tone: 'rose' as const, text: 'Pulsa «Generar insights AI» para analizar la calidad de los modelos filtrados.' },
+    { tag: 'Calidad & Terminado', tone: 'rose' as const, text: 'Pulsa «Generar diagnóstico» para analizar la calidad de los modelos filtrados.' },
     { tag: 'Lead Timings Planta', tone: 'amber' as const, text: 'El diagnóstico de tiempos de planta se calcula con los registros del corte actual.' },
     { tag: 'Variabilidad / Volumen', tone: 'indigo' as const, text: 'Se identificará el líder de volumen y el rezago en cumplimiento.' }
   ];
 
+  if (backendEnabled && !hasLoadedOnce && performanceLoading) {
+    return <ModuleLoadingState label="Modelos y Productos" />;
+  }
+
   // RECHARTS CHART MAPPINGS (7 GRAPHICS CONFIGURED BEUTIFULLY)
-  
-  // Chart 1: Ranking de Modelos por Pares Producidos
+  // Chart 1: Ranking de Modelos por Pares a Embarque
   const rankingModelosData = sortedByVol.map(m => ({
-    name: m.name,
+    name: baseModelName(m.name),
     'Pares': m.producido
   }));
 
   // Chart 2: Tendencia de Producción por Modelo (Past 10 date checkpoints)
-  const daysSorted = Array.from(new Set(filteredRecords.map(l => l.fecha))).sort().slice(-10) as string[];
-  const tendenciaModelosData = daysSorted.map(dateStr => {
-    const dayRecords = filteredRecords.filter(l => l.fecha === dateStr);
-    const result: Record<string, any> = { date: dateStr.split('-').slice(1).join('/') };
-    dayRecords.forEach(l => {
-      result[l.modeloName] = (result[l.modeloName] || 0) + l.paresProducidos;
-    });
-    return result;
+  const parseDate = (value: string) => new Date(`${value}T00:00:00`);
+  const formatDateKey = (date: Date) => date.toISOString().slice(0, 10);
+  const uniqueDatesSorted = Array.from(new Set(filteredRecords.map(l => l.fecha))).sort() as string[];
+  const firstTrendDate = uniqueDatesSorted[0];
+  const lastTrendDate = uniqueDatesSorted[uniqueDatesSorted.length - 1];
+  const trendDays = firstTrendDate && lastTrendDate
+    ? Math.max(1, Math.round((parseDate(lastTrendDate).getTime() - parseDate(firstTrendDate).getTime()) / 86400000) + 1)
+    : 0;
+  const trendGranularity: 'dia' | 'semana' | 'mes' = trendDays > 180 ? 'mes' : trendDays > 45 ? 'semana' : 'dia';
+  const trendBucket = (dateStr: string) => {
+    const date = parseDate(dateStr);
+    if (trendGranularity === 'mes') return dateStr.slice(0, 7);
+    if (trendGranularity === 'semana') {
+      const day = date.getDay() || 7;
+      date.setDate(date.getDate() - day + 1);
+      return formatDateKey(date);
+    }
+    return dateStr;
+  };
+  const trendLabel = (bucket: string) => {
+    if (trendGranularity === 'mes') return bucket;
+    if (trendGranularity === 'semana') return `Sem ${bucket.slice(5).replace('-', '/')}`;
+    return bucket.split('-').slice(1).join('/');
+  };
+  const tendenciaBuckets = new Map<string, Record<string, any>>();
+  filteredRecords.forEach(l => {
+    const bucket = trendBucket(l.fecha);
+    const current = tendenciaBuckets.get(bucket) ?? { date: trendLabel(bucket) };
+    const key = baseModelName(l.modeloName);
+    current[key] = (current[key] || 0) + l.paresProducidos;
+    tendenciaBuckets.set(bucket, current);
   });
+  const tendenciaModelosData = Array.from(tendenciaBuckets.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, row]) => row);
+  const uniqueShortModels = Array.from(new Set(filteredRecords.map(l => baseModelName(l.modeloName)))).filter((m): m is string => Boolean(m));
 
   // Chart 3: Pareto de Defectos por Modelo (Volumes and Percentage yield)
   let accumulatedDefectPct = 0;
@@ -5699,7 +6260,7 @@ export const ModelosProductosView: React.FC = () => {
     const currentPct = Math.round((m.defectuosos / totalDefectsSum) * 100);
     accumulatedDefectPct += currentPct;
     return {
-      name: m.name,
+      name: baseModelName(m.name),
       'Defectos': m.defectuosos,
       'Pareto %': Math.min(100, accumulatedDefectPct)
     };
@@ -5707,21 +6268,21 @@ export const ModelosProductosView: React.FC = () => {
 
   // Chart 4: Lead time promedio por modelo
   const leadTimeChartData = summariesList.map(m => ({
-    name: m.name,
-    'Lead Time Hrs': Number(avgLeadTime(m).toFixed(1))
-  })).sort((a, b) => b['Lead Time Hrs'] - a['Lead Time Hrs']);
+    name: baseModelName(m.name),
+    'Tiempo registrado (días)': Number(avgLeadTimeDays(m).toFixed(1))
+  })).sort((a, b) => b['Tiempo registrado (días)'] - a['Tiempo registrado (días)']);
 
   // Chart 5: Productividad por modelo (Average volume produced per run)
   const productividadModelData = summariesList.map(m => ({
-    name: m.name,
+    name: baseModelName(m.name),
     'Prod. Promedio Batch': m.lotes > 0 ? Math.round(m.producido / m.lotes) : 0
   })).sort((a, b) => b['Prod. Promedio Batch'] - a['Prod. Promedio Batch']);
 
-  // Chart 6: Cumplimiento de entrega por modelo (%)
+  // Chart 6: Pares a segunda por modelo (%)
   const cumplimientoModelData = summariesList.map(m => ({
-    name: m.name,
-    'Cumplimiento %': modelCompliance(m)
-  })).sort((a, b) => b['Cumplimiento %'] - a['Cumplimiento %']);
+    name: baseModelName(m.name),
+    'Pares a segunda %': m.producido > 0 ? Number(((m.segundas / m.producido) * 100).toFixed(1)) : 0
+  })).sort((a, b) => b['Pares a segunda %'] - a['Pares a segunda %']);
 
   // Chart 7: Producción por Color
   const colorMap: Record<string, number> = {};
@@ -5733,6 +6294,9 @@ export const ModelosProductosView: React.FC = () => {
     'Pares': val
   })).sort((a, b) => b['Pares'] - a['Pares']);
 
+  const colorLabelLines = Math.max(1, ...produccionColorData.map(row => wrapColorName(row.name).length));
+  const colorPlotHeight = Math.max(280, produccionColorData.length * Math.max(32, colorLabelLines * 14 + 4) + 38);
+
   // Dynamic context matching based on active selection (selectedProductModel)
   const selectedModelLogs = filteredRecords.filter(l => l.modeloName === selectedProductModel);
   const selectedModelStats = summariesList.find(s => s.name === selectedProductModel) || {
@@ -5742,6 +6306,7 @@ export const ModelosProductosView: React.FC = () => {
     defectuosos: 0,
     segundas: 0,
     reprocesos: 0,
+    pedidos: 0,
     leadTimeSum: 0,
     leadTimeWeight: 0,
     timeInySum: 0,
@@ -5753,6 +6318,7 @@ export const ModelosProductosView: React.FC = () => {
     count: 0,
     entregasCumplidas: 0,
     entregasTotal: 0
+    ,paresPorTalla: {}
   };
 
   const selectedModelDefectPct = selectedModelStats.producido > 0 ? Number(((selectedModelStats.defectuosos / selectedModelStats.producido) * 100).toFixed(2)) : 0;
@@ -5763,20 +6329,28 @@ export const ModelosProductosView: React.FC = () => {
   const selectedModelClientes = Array.from(new Set(selectedModelLogs.map(l => l.cliente)));
   
   // Tallas distribution based on selected model
-  const tallasDistribution = selectedModelStats.producido > 0 ? [
-    { tallas: '22-23 (Damas)', pares: Math.round(selectedModelStats.producido * 0.15) },
-    { tallas: '24-25 (Mediano)', pares: Math.round(selectedModelStats.producido * 0.40) },
-    { tallas: '26-27 (Grande)', pares: Math.round(selectedModelStats.producido * 0.35) },
-    { tallas: '28-29 (Familiar)', pares: Math.round(selectedModelStats.producido * 0.10) }
-  ] : [];
+  const tallasDistribution = Object.entries(selectedModelStats.paresPorTalla || {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([talla, pares]) => ({ tallas: `Punto ${talla}`, pares }));
+  const selectedModelCatalog = modelCatalog.find(model =>
+    selectedModelLogs.some(log => log.modeloId === String(model.id || model.codigo || ''))
+      || baseModelName(String(model.name || model.nombre || model.codigo || '')).toUpperCase() === selectedProductModel.toUpperCase()
+  );
+  const handleModelRangeStartChange = (value: string) => {
+    setFiltroRangoInicio(value);
+    if (value > filtroRangoFin) setFiltroRangoFin(monthEnd(value));
+  };
+  const handleModelRangeEndChange = (value: string) => {
+    setFiltroRangoFin(value);
+    if (value < filtroRangoInicio) setFiltroRangoInicio(monthStart(value));
+  };
 
   const handleClearFiltersAll = () => {
     setFiltroModelo('');
     setFiltroColor('');
     setFiltroCliente('');
-    setFiltroFecha('');
-    setFiltroRangoInicio(new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString().slice(0, 10));
-    setFiltroRangoFin(new Date().toISOString().slice(0, 10));
+    setFiltroRangoInicio(monthStart());
+    setFiltroRangoFin(monthEnd());
     setFiltroEtapa('');
     setFiltroArea('');
     setFiltroEstatus('');
@@ -5785,39 +6359,18 @@ export const ModelosProductosView: React.FC = () => {
   return (
     <div className="space-y-6">
 
-      {/* HEADER CAPTION */}
-      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-cyan-400 uppercase tracking-widest font-bold block mb-1">
-            MÓDULO DE DESEMPEÑO E INGENIERÍA DE PRODUCTO
-          </span>
-          <h2 className="text-xl font-black font-sans text-slate-100 uppercase tracking-tight leading-none mb-1 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-cyan-500 animate-pulse"></span>
-            Performance Analítico de Modelos y Productos
-          </h2>
-          <p className="text-xs text-slate-400 font-sans">
-            Rendimiento histórico de moldes EVA, porcentaje de rechazo / mermas y tiempos de ciclo técnico para el Tenant: <strong className="text-slate-300">{currentTenant.name}</strong>.
-          </p>
-        </div>
-      </div>
 
       {/* 1. FILTROS SUPERIORES COMPLETO */}
-      <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-900 pb-3">
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-cyan-500" />
-            <span className="text-xs font-mono text-slate-300 uppercase tracking-wider font-bold">Consola de Ingeniería y Productos</span>
-          </div>
-          <button
-            onClick={handleClearFiltersAll}
-            className="text-[10px] bg-slate-900 hover:bg-slate-850 px-2 py-1 text-slate-400 hover:text-white border border-slate-800 rounded font-mono transition flex items-center gap-1"
-          >
-            <RotateCcw className="w-3 h-3" />
-            Limpiar Filtros
-          </button>
-        </div>
+      <CompactFilterPanel
+        id="modelos-productos-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={handleClearFiltersAll}
+        summary={`${filtroRangoInicio} → ${filtroRangoFin} · ${filterSummary([filtroModelo, filtroColor, filtroCliente, filtroArea, filtroEstatus], 'Todos')}`}
+        status={hasLoadedOnce && performanceLoading ? "Actualizando…" : undefined}
+      >
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-4">
           
           {/* Modelo */}
           <div className="space-y-1">
@@ -5864,42 +6417,29 @@ export const ModelosProductosView: React.FC = () => {
             </select>
           </div>
 
-          {/* Fecha */}
-          <div className="space-y-1">
-            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Fecha Ejecución</label>
-            <input
-              type="date"
-              value={filtroFecha}
-              onChange={(e) => setFiltroFecha(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-800 rounded-lg p-1 text-xs text-slate-200 focus:outline-none focus:border-cyan-500"
-            />
-          </div>
-
           {/* Rango Inicio */}
           <div className="space-y-1">
-            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Rango Desde</label>
-            <input
-              type="date"
+            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Mes desde</label>
+            <MonthInput
               value={filtroRangoInicio}
-              onChange={(e) => setFiltroRangoInicio(e.target.value)}
+              onChange={handleModelRangeStartChange}
               className="w-full bg-slate-900 border border-slate-800 rounded-lg p-1 text-xs text-slate-200 focus:outline-none"
             />
           </div>
 
           {/* Rango Fin */}
           <div className="space-y-1">
-            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Rango Hasta</label>
-            <input
-              type="date"
+            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Mes hasta</label>
+            <MonthInput end
               value={filtroRangoFin}
-              onChange={(e) => setFiltroRangoFin(e.target.value)}
+              onChange={handleModelRangeEndChange}
               className="w-full bg-slate-900 border border-slate-800 rounded-lg p-1 text-xs text-slate-200 focus:outline-none"
             />
           </div>
 
           {/* Etapa / Área */}
           <div className="space-y-1">
-            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Área de Trabajo</label>
+            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">Área actual de los lotes</label>
             <select
               value={filtroArea}
               onChange={(e) => {
@@ -5934,14 +6474,21 @@ export const ModelosProductosView: React.FC = () => {
           </div>
 
         </div>
-      </div>
+      </CompactFilterPanel>
 
+      {performanceError ? (
+        <div role="alert" className="p-4 text-sm text-red-500">No se pudieron cargar los datos de este período. Cambia el mes para volver a consultar.</div>
+      ) : performanceLoading ? (
+        <div role="status" className="p-4 text-sm">Cargando modelos del período seleccionado…</div>
+      ) : summariesList.length === 0 ? (
+        <div role="status" className="p-6 text-sm text-slate-500">No hay modelos para los meses y filtros seleccionados.</div>
+      ) : (<>
       {/* 2. KPIS SUPERIORES COMPLETO */}
       <div className="w-full grid grid-cols-[repeat(auto-fit,minmax(140px,1fr))] gap-3">
         
         <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
           <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            Pares Producidos
+            Pares a Embarque
           </span>
           <div className="text-lg font-bold font-mono text-cyan-400">
             {totalPares.toLocaleString()}
@@ -5949,75 +6496,79 @@ export const ModelosProductosView: React.FC = () => {
           <span className="text-[9px] font-mono text-slate-550 block">Muestra consolidada</span>
         </div>
 
-        <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
-          <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            Modelo Líder Vol.
-          </span>
-          <div className="text-base font-bold font-sans text-slate-100 truncate">
-            {modeloMasProducido}
-          </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Mayor volumen</span>
-        </div>
+        {!hasModeloFilter && (
+          <>
+            <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
+              <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
+                Modelo Líder Vol.
+              </span>
+              <div className="text-base font-bold font-sans text-slate-100 truncate">
+                {modeloMasProducido}
+              </div>
+              <span className="text-[9px] font-mono text-slate-550 block">Mayor volumen</span>
+            </div>
+
+            <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
+              <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
+                Menor tasa de defecto
+              </span>
+              <div className="text-base font-bold font-sans text-green-400 truncate">
+                {qualityAvailable ? modeloMayorEficiencia : 'N/D'}
+              </div>
+              <span className="text-[9px] font-mono text-slate-550 block">Menor mermas de lote</span>
+            </div>
+
+            <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
+              <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
+                Mayor Defectivo
+              </span>
+              <div className="text-base font-bold font-sans text-red-400 truncate">
+                {qualityAvailable ? modeloMayorDefectivo : 'N/D'}
+              </div>
+              <span className="text-[9px] font-mono text-slate-550 block">Tasa de rechazo crítica</span>
+            </div>
+
+            <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
+              <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
+                Mejor Cumplimiento
+              </span>
+              <div className="text-base font-bold font-sans text-indigo-400 truncate">
+                {modeloMejorCumplimiento}
+              </div>
+              <span className="text-[9px] font-mono text-slate-550 block">Entrada a Embarque en plazo</span>
+            </div>
+          </>
+        )}
 
         <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
           <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            Mayor Eficiencia
-          </span>
-          <div className="text-base font-bold font-sans text-green-400 truncate">
-            {modeloMayorEficiencia}
-          </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Menor mermas de lote</span>
-        </div>
-
-        <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
-          <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            Mayor Defectivo
-          </span>
-          <div className="text-base font-bold font-sans text-red-400 truncate">
-            {modeloMayorDefectivo}
-          </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Tasa de rechazo crítica</span>
-        </div>
-
-        <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
-          <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            Mejor Cumplimiento
-          </span>
-          <div className="text-base font-bold font-sans text-indigo-400 truncate">
-            {modeloMejorCumplimiento}
-          </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Entregas a tiempo</span>
-        </div>
-
-        <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
-          <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            Cumplimiento Prom.
+            Pares a segunda
           </span>
           <div className="text-lg font-bold font-mono text-indigo-400">
-            {cumplimientoPromedioPedido}%
+            {qualityAvailable ? `${pctParesSegunda}%` : 'N/D'}
           </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Por pedido</span>
+          <span className="text-[9px] font-mono text-slate-550 block">Pares a segunda</span>
         </div>
 
         <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
           <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            Modelos Activos
+            {hasModeloFilter ? 'Pedidos Modelo' : 'Modelos Activos'}
           </span>
           <div className="text-lg font-bold font-mono text-slate-205 text-slate-200">
-            {totalModelosActivos}
+            {hasModeloFilter ? totalPedidosModelo.toLocaleString() : totalModelosActivos.toLocaleString()}
           </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Moldes en corrida</span>
+          <span className="text-[9px] font-mono text-slate-550 block">{hasModeloFilter ? 'Pedidos con ese modelo' : 'Moldes en corrida'}</span>
         </div>
 
       </div>
 
-      {/* 6. AUTOMATED INSIGHTS / RECOMENDACIONES SIMULADAS */}
+      {/* 6. INSIGHTS BAJO DEMANDA (diagnóstico calculado de los registros filtrados) */}
       <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <Activity className="w-5 h-5 text-indigo-400" />
             <h3 className="text-xs font-bold font-mono text-slate-200 uppercase tracking-widest">
-              💡 Insights Automáticos y Diagnóstico Operativo Simulador
+              💡 Insights Automáticos y Diagnóstico Operativo
             </h3>
           </div>
           <button
@@ -6030,7 +6581,7 @@ export const ModelosProductosView: React.FC = () => {
                 <Activity className="w-3 h-3 animate-pulse" />
                 Analizando {filteredRecords.length} registros…
               </>
-            ) : aiInsightsGenerated ? 'Regenerar insights AI' : 'Generar insights AI'}
+            ) : aiInsightsGenerated ? 'Regenerar insights AI' : 'Generar diagnóstico'}
           </button>
         </div>
 
@@ -6056,24 +6607,24 @@ export const ModelosProductosView: React.FC = () => {
       </div>
 
       {/* 3. GRÁFIQUES DE RENDIMIENTO (7 TOTAL PANELS) */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
 
         {/* Gráfica 1: Ranking por Pares */}
-        <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl overflow-hidden">
+        <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl overflow-hidden lg:col-span-2">
           <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
             🥇 Ranking de Modelos por Pares
           </h3>
           <p className="text-[10px] text-slate-500 mb-4 leading-none">
-            Volumen consolidado de inyecciones exitosas.
+            Pares con entrada a Embarque registrada en el período.
           </p>
-          <div className="h-56 overflow-x-auto">
+          <div className="h-[280px] overflow-x-auto">
             <div className="w-full min-w-[420px] h-full">
             <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
               <RechartsBarChart data={rankingModelosData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                 <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <RechartsXAxis dataKey="name" stroke="#64748b" style={{ fontSize: '8px' }} />
                 <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '10px' }} />
+                <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '10px', color: '#0f172a' }} />
                 <RechartsBar dataKey="Pares" fill="#3b82f6" radius={[4, 4, 0, 0]} />
               </RechartsBarChart>
             </RechartsResponsiveContainer>
@@ -6084,20 +6635,20 @@ export const ModelosProductosView: React.FC = () => {
         {/* Gráfica 2: Tendencia de Producción */}
         <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl overflow-hidden">
           <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
-            📈 Tendencia por Modelo (Pares/Día)
+            📈 Tendencia por Modelo (Pares/{trendGranularity === 'mes' ? 'Mes' : trendGranularity === 'semana' ? 'Semana' : 'Día'})
           </h3>
           <p className="text-[10px] text-slate-500 mb-4 leading-none">
-            Análisis de las ultimas corridas diarias.
+            Agrupación automática según amplitud del periodo.
           </p>
-          <div className="h-56 overflow-x-auto">
+          <div className="h-[280px] overflow-x-auto">
             <div className="w-full min-w-[420px] h-full">
             <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
               <RechartsLineChart data={tendenciaModelosData} margin={{ top: 5, right: 10, left: -25, bottom: 5 }}>
                 <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <RechartsXAxis dataKey="date" stroke="#64748b" style={{ fontSize: '8px' }} />
                 <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '10px' }} />
-                {uniqueModels.map((model, idx) => (
+                <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '10px', color: '#0f172a' }} />
+                {uniqueShortModels.map((model, idx) => (
                   <RechartsLine key={model} type="monotone" dataKey={model} stroke={['#10b981', '#3b82f6', '#f59e0b', '#a855f7'][idx % 4]} strokeWidth={2} dot={{ r: 1 }} />
                 ))}
               </RechartsLineChart>
@@ -6105,6 +6656,30 @@ export const ModelosProductosView: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {/* Gráfica 7: Producción por Color */}
+        <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl overflow-hidden">
+          <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
+            🎨 Volumen de Producción por Color Pigmento
+          </h3>
+          <p className="text-[10px] text-slate-500 mb-4 leading-none">
+            Análisis de distribución de tintas y materias primas EVA.
+          </p>
+          <div className="h-[280px] overflow-auto">
+            <div className="w-full min-w-[360px]" style={{ height: colorPlotHeight }}>
+            <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
+              <RechartsBarChart data={produccionColorData} layout="vertical" margin={{ top: 12, right: 16, left: 8, bottom: 12 }}>
+                <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                <RechartsXAxis type="number" stroke="#64748b" style={{ fontSize: '8px' }} />
+                <RechartsYAxis dataKey="name" type="category" width={160} interval={0} stroke="#64748b" tick={<ColorNameTick />} />
+                <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '10px', color: '#0f172a' }} />
+                <RechartsBar dataKey="Pares" fill="#8b5cf6" radius={[0, 4, 4, 0]} />
+              </RechartsBarChart>
+            </RechartsResponsiveContainer>
+            </div>
+          </div>
+        </div>
+
 
         {/* Gráfica 3: Pareto de Defectos por Modelo */}
         <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl overflow-hidden">
@@ -6114,89 +6689,71 @@ export const ModelosProductosView: React.FC = () => {
           <p className="text-[10px] text-slate-500 mb-4 leading-none">
             Volumen absoluto de merma y % acumulado.
           </p>
-          <div className="h-56 overflow-x-auto">
+          {!qualityAvailable ? <p className="p-6 text-xs text-slate-500">Calidad no disponible en el origen para este período.</p> : (<>
+          <div className="h-[280px] overflow-x-auto">
             <div className="w-full min-w-[420px] h-full">
             <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
               <RechartsBarChart data={paretoDefectosData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                 <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <RechartsXAxis dataKey="name" stroke="#64748b" style={{ fontSize: '8px' }} />
                 <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '10px' }} />
+                <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '10px', color: '#0f172a' }} />
                 <RechartsBar dataKey="Defectos" fill="#ef4444" radius={[4, 4, 0, 0]} />
               </RechartsBarChart>
             </RechartsResponsiveContainer>
             </div>
           </div>
+          </>)}
         </div>
 
-        {/* Gráfica 4: Lead Time promedio */}
+        {/* Gráfica 6: Cumplimiento a Embarque */}
         <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl overflow-hidden">
           <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
-            ⏳ Lead Time Promedio (Horas)
+            📦 Pares a segunda por modelo (%)
           </h3>
           <p className="text-[10px] text-slate-500 mb-4 leading-none">
-            Tiempo de ciclo desde almacén hasta embarque.
+            Porcentaje de pares clasificados como segunda.
           </p>
-          <div className="h-56 overflow-x-auto">
-            <div className="w-full min-w-[420px] h-full">
-            <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
-              <RechartsBarChart data={leadTimeChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
-                <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                <RechartsXAxis dataKey="name" stroke="#64748b" style={{ fontSize: '7px' }} />
-                <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '10px' }} />
-                <RechartsBar dataKey="Lead Time Hrs" fill="#a855f7" radius={[4, 4, 0, 0]} />
-              </RechartsBarChart>
-            </RechartsResponsiveContainer>
-            </div>
-          </div>
-        </div>
-
-        {/* Gráfica 6: Cumplimiento de Entrega */}
-        <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl overflow-hidden">
-          <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
-            📦 Cumplimiento de entrega (%)
-          </h3>
-          <p className="text-[10px] text-slate-500 mb-4 leading-none">
-            Porcentaje de pedidos cerrados a tiempo real.
-          </p>
-          <div className="h-56 overflow-x-auto">
+          {!qualityAvailable ? <p className="p-6 text-xs text-slate-500">Calidad no disponible en el origen para este período.</p> : (<>
+          <div className="h-[280px] overflow-x-auto">
             <div className="w-full min-w-[420px] h-full">
             <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
               <RechartsBarChart data={cumplimientoModelData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                 <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <RechartsXAxis dataKey="name" stroke="#64748b" style={{ fontSize: '7px' }} />
                 <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '10px' }} />
-                <RechartsBar dataKey="Cumplimiento %" fill="#06b6d4" />
+                <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '10px', color: '#0f172a' }} />
+                <RechartsBar dataKey="Pares a segunda %" fill="#06b6d4" />
+              </RechartsBarChart>
+            </RechartsResponsiveContainer>
+            </div>
+          </div>
+          </>)}
+        </div>
+
+        {/* Gráfica 4: Lead Time promedio */}
+        <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl overflow-hidden lg:col-span-2">
+          <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
+            ⏳ Tiempo registrado (Días)
+          </h3>
+          <p className="text-[10px] text-slate-500 mb-4 leading-none">
+            Suma de las permanencias medias medidas en Inyección, Aduana y Banda; puede incluir etapas de distintos lotes.
+          </p>
+          <div className="h-[280px] overflow-x-auto">
+            <div className="w-full min-w-[420px] h-full">
+            <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
+              <RechartsBarChart data={leadTimeChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
+                <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                <RechartsXAxis dataKey="name" stroke="#64748b" style={{ fontSize: '7px' }} />
+                <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
+                <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '10px', color: '#0f172a' }} />
+                <RechartsBar dataKey="Tiempo registrado (días)" fill="#a855f7" radius={[4, 4, 0, 0]} />
               </RechartsBarChart>
             </RechartsResponsiveContainer>
             </div>
           </div>
         </div>
 
-        {/* Gráfica 7: Producción por Color */}
-        <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl xl:col-span-2 overflow-hidden">
-          <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
-            🎨 Volumen de Producción por Color Pigmento
-          </h3>
-          <p className="text-[10px] text-slate-500 mb-4 leading-none">
-            Análisis de distribución de tintas y materias primas EVA.
-          </p>
-          <div className="h-56 overflow-x-auto">
-            <div className="w-full min-w-[560px] h-full">
-            <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
-              <RechartsBarChart data={produccionColorData} layout="vertical" margin={{ top: 5, right: 5, left: -10, bottom: 5 }}>
-                <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                <RechartsXAxis type="number" stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsYAxis dataKey="name" type="category" stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '10px' }} />
-                <RechartsBar dataKey="Pares" fill="#8b5cf6" radius={[0, 4, 4, 0]} />
-              </RechartsBarChart>
-            </RechartsResponsiveContainer>
-            </div>
-          </div>
-        </div>
 
       </div>
 
@@ -6220,13 +6777,15 @@ export const ModelosProductosView: React.FC = () => {
           </div>
 
           <div className="overflow-x-auto rounded-lg border border-slate-900">
-            <table className="w-full text-left font-sans text-xs">
+            <PaginatedTable<(typeof summariesList)[number]> data={summariesList}>
+            {pageRows => (
+          <table className="w-full text-left font-sans text-xs">
               <thead className="bg-slate-900 font-mono text-slate-450 uppercase text-[10px] tracking-wider border-b border-slate-800">
                 <tr>
                   <th className="py-3 px-3 font-bold text-slate-300">Modelo</th>
                   <th className="py-3 px-3 text-right font-bold">Total Pares</th>
                   <th className="py-3 px-3 text-right font-bold">% Partic.</th>
-                  <th className="py-3 px-3 text-right font-bold">LeadTime Prom.</th>
+                  <th className="py-3 px-3 text-right font-bold">Tiempo reg.</th>
                   <th className="py-3 px-3 text-right font-bold">Iny. Prom</th>
                   <th className="py-3 px-3 text-right font-bold">Aduana Prom</th>
                   <th className="py-3 px-3 text-right font-bold">Banda Prom</th>
@@ -6236,7 +6795,7 @@ export const ModelosProductosView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-900/40 bg-slate-950">
-                {summariesList.map((m) => {
+                {pageRows.map((m) => {
                   const part = totalPares > 0 ? ((m.producido / totalPares) * 100).toFixed(1) : '0';
                   const defRate = m.producido > 0 ? ((m.defectuosos / m.producido) * 100).toFixed(1) : '0';
                   const compliance = modelCompliance(m);
@@ -6246,6 +6805,9 @@ export const ModelosProductosView: React.FC = () => {
                     <tr 
                       key={m.name}
                       onClick={() => setSelectedProductModel(m.name)}
+                      tabIndex={0}
+                      aria-selected={isSelected}
+                      onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedProductModel(m.name); } }}
                       className={`hover:bg-slate-900/60 cursor-pointer transition-colors ${
                         isSelected ? 'bg-indigo-950/25 border-l-4 border-l-cyan-500' : ''
                       }`}
@@ -6256,18 +6818,20 @@ export const ModelosProductosView: React.FC = () => {
                       </td>
                       <td className="py-3.5 px-3 text-right text-slate-300 font-mono font-semibold">{m.producido.toLocaleString()}</td>
                       <td className="py-3.5 px-3 text-right text-slate-400 font-mono">{part}%</td>
-                      <td className="py-3.5 px-3 text-right text-slate-300 font-mono">{avgLeadTime(m).toFixed(1)} hrs</td>
-                      <td className="py-3.5 px-3 text-right text-slate-450 font-mono">{Math.round(avgInyTime(m)).toLocaleString()}m</td>
-                      <td className="py-3.5 px-3 text-right text-slate-450 font-mono">{Math.round(avgEstTime(m)).toLocaleString()}m</td>
-                      <td className="py-3.5 px-3 text-right text-slate-450 font-mono">{Math.round(avgBndTime(m)).toLocaleString()}m</td>
-                      <td className="py-3.5 px-3 text-right text-red-400 font-mono font-bold">{defRate}%</td>
-                      <td className="py-3.5 px-3 text-right text-slate-400 font-mono">{m.segundas.toLocaleString()}</td>
-                      <td className="py-3.5 px-3 text-right font-mono font-bold text-cyan-400">{compliance}%</td>
+                      <td className="py-3.5 px-3 text-right text-slate-300 font-mono">{m.leadTimeWeight > 0 ? `${avgLeadTimeDays(m).toFixed(1)} d` : 'N/D'}</td>
+                      <td className="py-3.5 px-3 text-right text-slate-450 font-mono">{m.timeInyWeight > 0 ? `${Math.round(avgInyTime(m))}m` : 'N/D'}</td>
+                      <td className="py-3.5 px-3 text-right text-slate-450 font-mono">{m.timeEstWeight > 0 ? `${Math.round(avgEstTime(m))}m` : 'N/D'}</td>
+                      <td className="py-3.5 px-3 text-right text-slate-450 font-mono">{m.timeBndWeight > 0 ? `${Math.round(avgBndTime(m))}m` : 'N/D'}</td>
+                      <td className="py-3.5 px-3 text-right text-red-400 font-mono font-bold">{qualityAvailable ? `${defRate}%` : 'N/D'}</td>
+                      <td className="py-3.5 px-3 text-right text-slate-400 font-mono">{qualityAvailable ? m.segundas.toLocaleString() : 'N/D'}</td>
+                      <td className="py-3.5 px-3 text-right font-mono font-bold text-cyan-400">{m.entregasTotal > 0 ? `${compliance}%` : 'N/D'}</td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+            )}
+          </PaginatedTable>
           </div>
         </div>
 
@@ -6283,7 +6847,7 @@ export const ModelosProductosView: React.FC = () => {
               </h3>
             </div>
             <span className="px-2 py-0.5 rounded bg-cyan-900/30 text-cyan-400 border border-cyan-800 text-[10px] font-mono font-bold">
-              OEE ACTIVO
+              {selectedProductModel ? 'MODELO SELECCIONADO' : 'SIN DATOS'}
             </span>
           </div>
 
@@ -6292,7 +6856,7 @@ export const ModelosProductosView: React.FC = () => {
             {/* Quick Metrics */}
             <div className="grid grid-cols-2 gap-3">
               <div className="p-3 bg-slate-950 rounded-lg border border-slate-850">
-                <span className="text-[10px] font-mono text-slate-500 uppercase block">Total Producido</span>
+                <span className="text-[10px] font-mono text-slate-500 uppercase block">Pares a Embarque</span>
                 <span className="text-sm font-bold font-mono text-slate-200">
                   {selectedModelStats.producido.toLocaleString()} pares
                 </span>
@@ -6300,21 +6864,30 @@ export const ModelosProductosView: React.FC = () => {
               <div className="p-3 bg-slate-950 rounded-lg border border-slate-850">
                 <span className="text-[10px] font-mono text-slate-500 uppercase block">Cumplimiento</span>
                 <span className={`text-sm font-bold font-mono ${selectedModelCompliance >= 90 ? 'text-green-400' : 'text-amber-500'}`}>
-                  {selectedModelCompliance}%
+                  {selectedModelStats.entregasTotal > 0 ? `${selectedModelCompliance}%` : 'N/D'}
                 </span>
               </div>
               <div className="p-3 bg-slate-950 rounded-lg border border-slate-850">
                 <span className="text-[10px] font-mono text-red-500 uppercase block">Porcentaje Defecto</span>
                 <span className="text-sm font-bold font-mono text-red-400">
-                  {selectedModelDefectPct}%
+                  {qualityAvailable ? `${selectedModelDefectPct}%` : 'N/D'}
                 </span>
               </div>
               <div className="p-3 bg-slate-950 rounded-lg border border-slate-850">
-                <span className="text-[10px] font-mono text-indigo-400 uppercase block">Lead Time Promedio</span>
+                <span className="text-[10px] font-mono text-indigo-400 uppercase block">Tiempo registrado</span>
                 <span className="text-sm font-bold font-mono text-slate-200">
-                  {avgLeadTime(selectedModelStats).toFixed(1)} hrs
+                  {selectedModelStats.leadTimeWeight > 0 ? `${avgLeadTimeDays(selectedModelStats).toFixed(1)} d` : 'N/D'}
                 </span>
               </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 bg-slate-950 p-3.5 rounded-lg border border-slate-850 text-[10px]">
+              <div><span className="text-slate-500 block">Línea</span><strong className="text-slate-200">{String(selectedModelCatalog?.line_name || selectedModelCatalog?.linea || '—')}</strong></div>
+              <div><span className="text-slate-500 block">Categoría</span><strong className="text-slate-200">{String(selectedModelCatalog?.categoria || '—')}</strong></div>
+              <div><span className="text-slate-500 block">Tipo producto</span><strong className="text-slate-200">{String(selectedModelCatalog?.tipo_producto || '—')}</strong></div>
+              <div><span className="text-slate-500 block">Flujo</span><strong className="text-slate-200">{String(selectedModelCatalog?.flujo || '—')}</strong></div>
+              <div><span className="text-slate-500 block">Costo ERP</span><strong className="text-cyan-300">{selectedModelCatalog?.costo == null ? '—' : `$${Number(selectedModelCatalog.costo).toLocaleString('es-MX')}`}</strong></div>
+              <div><span className="text-slate-500 block">Días proceso</span><strong className="text-slate-200">{String(selectedModelCatalog?.dias_proceso || '—')}</strong></div>
             </div>
 
             {/* Timings per Station Progress Bars */}
@@ -6325,9 +6898,9 @@ export const ModelosProductosView: React.FC = () => {
               
               <div className="space-y-1.5">
                 <div className="flex justify-between text-[11px]">
-                  <span className="text-slate-400">Inyección de Compuesto</span>
+                  <span className="text-slate-400">Permanencia en Inyección</span>
                   <strong className="text-slate-300 font-mono">
-                    {Math.round(avgInyTime(selectedModelStats))} mins
+                    {selectedModelStats.timeInyWeight > 0 ? `${Math.round(avgInyTime(selectedModelStats))} mins` : 'N/D'}
                   </strong>
                 </div>
                 <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden">
@@ -6337,9 +6910,9 @@ export const ModelosProductosView: React.FC = () => {
 
               <div className="space-y-1.5">
                 <div className="flex justify-between text-[11px]">
-                  <span className="text-slate-400">Túnel de Estabilización</span>
+                  <span className="text-slate-400">Aduana</span>
                   <strong className="text-slate-300 font-mono">
-                    {Math.round(avgEstTime(selectedModelStats))} mins
+                    {selectedModelStats.timeEstWeight > 0 ? `${Math.round(avgEstTime(selectedModelStats))} mins` : 'N/D'}
                   </strong>
                 </div>
                 <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden">
@@ -6351,7 +6924,7 @@ export const ModelosProductosView: React.FC = () => {
                 <div className="flex justify-between text-[11px]">
                   <span className="text-slate-400">Banda de Recorte / Acabado</span>
                   <strong className="text-slate-300 font-mono">
-                    {Math.round(avgBndTime(selectedModelStats))} mins
+                    {selectedModelStats.timeBndWeight > 0 ? `${Math.round(avgBndTime(selectedModelStats))} mins` : 'N/D'}
                   </strong>
                 </div>
                 <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden">
@@ -6387,7 +6960,7 @@ export const ModelosProductosView: React.FC = () => {
             {/* Tallas Más Producidas Distribution */}
             <div className="space-y-2 bg-slate-950 p-3.5 rounded-lg border border-slate-850">
               <span className="text-[10px] font-mono text-slate-400 font-bold uppercase tracking-wider block">
-                📐 Distribución Estimada por Tallas:
+                📐 Distribución Real por Puntos:
               </span>
               <div className="space-y-1">
                 {tallasDistribution.map((t, idx) => (
@@ -6396,17 +6969,18 @@ export const ModelosProductosView: React.FC = () => {
                     <span className="text-slate-200 font-mono font-bold">{t.pares.toLocaleString()} pars</span>
                   </div>
                 ))}
+                {tallasDistribution.length === 0 && <span className="text-[10px] text-slate-600">Sin desglose FDB</span>}
               </div>
             </div>
 
-            {/* Operational recommendation block */}
+            {/* Resumen operativo del modelo (métricas reales del corte) */}
             <div className="p-4 bg-slate-950 rounded-lg border border-slate-850 space-y-2">
               <span className="text-[10px] font-mono text-cyan-400 font-bold block uppercase tracking-wider">
-                💡 RECOMENDACIÓN OPERATIVA SISMULADA CHAT G:
+                📊 Resumen operativo del modelo
               </span>
-              <p className="text-[11.5px] italic text-slate-300 leading-relaxed font-sans font-medium">
+              <p className="text-[11.5px] text-slate-300 leading-relaxed font-sans font-medium">
                 {selectedProductModel && (
-                  <span>Modelo <strong>{selectedProductModel}</strong>: defectivo <strong>{selectedModelDefectPct}%</strong>, cumplimiento <strong>{selectedModelCompliance}%</strong>. Recomendación pendiente de análisis AI real.</span>
+                  <span>Modelo <strong>{selectedProductModel}</strong>: defectivo <strong>{qualityAvailable ? `${selectedModelDefectPct}%` : 'N/D (el ERP no registra defectos)'}</strong>, cumplimiento a Embarque <strong>{selectedModelStats.entregasTotal > 0 ? `${selectedModelCompliance}%` : 'N/D'}</strong> en el corte filtrado.</span>
                 )}
               </p>
             </div>
@@ -6416,6 +6990,7 @@ export const ModelosProductosView: React.FC = () => {
 
       </div>
 
+      </>)}
     </div>
   );
 };
@@ -6444,6 +7019,7 @@ export interface RichQualityRecord {
 }
 
 export const CalidadView: React.FC = () => {
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const { currentTenant, addAuditLog } = useDashboard();
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [chartTab, setChartTab] = useState<'pareto-areas' | 'device-specs' | 'trends-rates'>('pareto-areas');
@@ -6472,9 +7048,9 @@ export const CalidadView: React.FC = () => {
   const [newDefecto, setNewDefecto] = useState('');
 
   // Distinct filter states
-  const [filtroFecha, setFiltroFecha] = useState('');
-  const [filtroRangoInicio, setFiltroRangoInicio] = useState('2026-05-10');
-  const [filtroRangoFin, setFiltroRangoFin] = useState('2026-05-25');
+  const [filtroFecha, setFiltroFecha] = useState(() => todayPlantDate());
+  const [filtroRangoInicio, setFiltroRangoInicio] = useState(() => todayPlantDate());
+  const [filtroRangoFin, setFiltroRangoFin] = useState(() => todayPlantDate());
   const [filtroArea, setFiltroArea] = useState('');
   const [filtroTurno, setFiltroTurno] = useState('');
   const [filtroInspector, setFiltroInspector] = useState('');
@@ -6575,11 +7151,86 @@ export const CalidadView: React.FC = () => {
   const sortedModels = Object.entries(modelDefects).sort((a, b) => b[1] - a[1]);
   const modeloCritico = sortedModels[0]?.[0] || 'Ninguno';
 
+  // --- Insights de calidad bajo demanda: solo hallazgos calculados de los registros filtrados ---
+  const [calidadInsights, setCalidadInsights] = useState<{ tag: string; tone: string; text: string }[] | null>(null);
+  const [calidadInsightsGenerating, setCalidadInsightsGenerating] = useState(false);
+
+  const buildCalidadInsights = (): { tag: string; tone: string; text: string }[] => {
+    if (filteredRecords.length === 0) {
+      return [{
+        tag: 'Sin registros',
+        tone: 'slate',
+        text: 'No hay registros de inspección en el corte/filtros actuales. Captura inspecciones o amplía el rango de fechas para generar el diagnóstico.'
+      }];
+    }
+    const cards: { tag: string; tone: string; text: string }[] = [];
+
+    if (totalDefectos > 0) {
+      cards.push({
+        tag: 'Defecto Recurrente',
+        tone: 'rose',
+        text: `La anomalía principal del corte es "${defectoPrincipal}" (${(sortedDefects[0]?.[1] || 0).toLocaleString()} pares), concentrada en el área de ${areaMayorDefecto}.`
+      });
+      cards.push({
+        tag: 'Modelo Bajo Lupa',
+        tone: 'pink',
+        text: `El modelo ${modeloCritico} acumula el mayor defecto del corte (${(sortedModels[0]?.[1] || 0).toLocaleString()} pares afectados).`
+      });
+      cards.push({
+        tag: 'Máquina / Banda Crítica',
+        tone: 'amber',
+        text: `${maquinaBandaCritica} concentra ${(sortedDevices[0]?.[1] || 0).toLocaleString()} pares con defecto, el mayor del corte.`
+      });
+      const turnoDefects: Record<string, number> = {};
+      filteredRecords.forEach(r => { turnoDefects[r.turno] = (turnoDefects[r.turno] || 0) + r.cantidadDefecto; });
+      const turnoCritico = Object.entries(turnoDefects).sort((a, b) => b[1] - a[1])[0];
+      if (turnoCritico && turnoCritico[1] > 0) {
+        cards.push({
+          tag: 'Turno Crítico',
+          tone: 'cyan',
+          text: `El Turno ${turnoCritico[0]} registra ${turnoCritico[1].toLocaleString()} pares con defecto, el mayor entre turnos del corte.`
+        });
+      }
+    } else {
+      cards.push({
+        tag: 'Calidad & Defectos',
+        tone: 'rose',
+        text: `Sin defectos registrados en el corte: ${totalInspeccionado.toLocaleString()} pares inspeccionados sin anomalías capturadas.`
+      });
+    }
+
+    cards.push({
+      tag: 'Tasas del Corte',
+      tone: 'indigo',
+      text: `Sobre ${totalInspeccionado.toLocaleString()} pares inspeccionados: ${pctDefectivo}% defectivo, ${pctSegundas}% segundas, ${totalReproceso.toLocaleString()} reprocesos y ${totalMerma.toLocaleString()} de merma.`
+    });
+
+    return cards;
+  };
+
+  const handleGenerateCalidadInsights = () => {
+    setCalidadInsightsGenerating(true);
+    setTimeout(() => {
+      setCalidadInsights(buildCalidadInsights());
+      setCalidadInsightsGenerating(false);
+      addAuditLog('CALIDAD', 'AI_INSIGHTS_GENERATED', `Insights de calidad generados con ${filteredRecords.length} registros filtrados`);
+    }, 500);
+  };
+
+  const CALIDAD_TONE_CLASSES: Record<string, { wrap: string; tag: string }> = {
+    rose: { wrap: 'bg-rose-950/15 border-rose-900/30', tag: 'text-rose-400' },
+    pink: { wrap: 'bg-pink-950/15 border-pink-900/30', tag: 'text-pink-400' },
+    amber: { wrap: 'bg-amber-950/15 border-amber-900/30', tag: 'text-amber-500' },
+    indigo: { wrap: 'bg-indigo-950/15 border-indigo-900/40', tag: 'text-indigo-400' },
+    cyan: { wrap: 'bg-cyan-950/15 border-cyan-900/30', tag: 'text-cyan-400' },
+    slate: { wrap: 'bg-slate-900/40 border-slate-800', tag: 'text-slate-400' }
+  };
+
   // CLEAR ALL FILTER HANDLER
   const handleClearFilters = () => {
-    setFiltroFecha('');
-    setFiltroRangoInicio('2026-05-10');
-    setFiltroRangoFin('2026-05-25');
+    setFiltroFecha(todayPlantDate());
+    setFiltroRangoInicio(todayPlantDate());
+    setFiltroRangoFin(todayPlantDate());
     setFiltroArea('');
     setFiltroTurno('');
     setFiltroInspector('');
@@ -6743,37 +7394,16 @@ export const CalidadView: React.FC = () => {
   return (
     <div className="space-y-6">
 
-      {/* TOP HEADER */}
-      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-pink-500 uppercase tracking-widest font-bold block mb-1">
-            MÓDULO DE ADUANA DE CALIDAD INDUSTRIAL
-          </span>
-          <h2 className="text-xl font-black font-sans text-slate-100 uppercase tracking-tight leading-none mb-1 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-pink-600 animate-pulse"></span>
-            Aduana de Control de Calidad EVA y Mermas
-          </h2>
-          <p className="text-xs text-slate-400 font-sans">
-            Mapeo integral de primeras, segundas, reproceso y merma por inyectoras y bandas. Tenant: <strong className="text-slate-300">{currentTenant.name}</strong>.
-          </p>
-        </div>
-      </div>
 
       {/* 1. FILTROS SUPERIORES COMPLETO (12 FILTERS) */}
-      <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-900 pb-3">
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-pink-500" />
-            <span className="text-xs font-mono text-slate-300 uppercase tracking-wider font-bold">Consola Integradora de Calidad PLASYECT</span>
-          </div>
-          <button 
-            onClick={handleClearFilters}
-            className="text-[10px] bg-slate-900 hover:bg-slate-850 px-2 py-1 text-slate-400 hover:text-white border border-slate-800 rounded font-mono transition flex items-center gap-1"
-          >
-            <RotateCcw className="w-3 h-3" />
-            Restablecer Rango Estándar
-          </button>
-        </div>
+      <CompactFilterPanel
+        id="calidad-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={handleClearFilters}
+        summary={`${filtroFecha ? `Día ${filtroFecha} · ` : ''}${filtroRangoInicio} → ${filtroRangoFin} · ${filterSummary([filtroArea, filtroTurno, filtroInspector, filtroLider, filtroMaquina, filtroBanda, filtroModelo, filtroColor, filtroDefecto, filtroCliente], 'Todos')}`}
+        clearLabel="Restablecer rango estándar"
+      >
 
         <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
           
@@ -6961,7 +7591,7 @@ export const CalidadView: React.FC = () => {
           </div>
 
         </div>
-      </div>
+      </CompactFilterPanel>
 
       {/* 2. KPIS SUPERIORES COMPLETO (12 DIRECT METRICS) */}
       <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
@@ -7100,53 +7730,43 @@ export const CalidadView: React.FC = () => {
 
       </div>
 
-      {/* 6. PANEL DE INSIGHTS AUTOMÁTICOS */}
+      {/* 6. PANEL DE INSIGHTS BAJO DEMANDA (calculados de los registros filtrados) */}
       <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-3">
-        <div className="flex items-center gap-2">
-          <Activity className="w-5 h-5 text-pink-500" />
-          <h3 className="text-xs font-bold font-mono text-slate-200 uppercase tracking-widest">
-            💡 Diagnóstico de Gestión de Calidad (Insights Inteligentes Simulados)
-          </h3>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Activity className="w-5 h-5 text-pink-500" />
+            <h3 className="text-xs font-bold font-mono text-slate-200 uppercase tracking-widest">
+              💡 Diagnóstico de Gestión de Calidad
+            </h3>
+          </div>
+          <button
+            onClick={handleGenerateCalidadInsights}
+            disabled={calidadInsightsGenerating}
+            className="px-3 py-1.5 text-[10px] font-mono font-bold uppercase tracking-wider rounded bg-pink-900 hover:bg-pink-800 text-white transition-colors disabled:opacity-60 disabled:cursor-wait cursor-pointer"
+          >
+            {calidadInsightsGenerating
+              ? 'Analizando…'
+              : calidadInsights ? 'Regenerar insights' : 'Generar insights'}
+          </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
-          
-          <div className="p-3.5 bg-rose-950/15 border border-rose-900/30 rounded-lg space-y-1">
-            <span className="text-[9px] font-mono text-rose-400 font-extrabold uppercase tracking-wider block">Defecto Recurrente</span>
-            <p className="text-[11px] text-slate-350 leading-relaxed font-sans">
-              La anomalía principal detectada en planta es <strong className="text-white">{defectoPrincipal}</strong>, concentrada en el área de <strong className="text-white">{areaMayorDefecto}</strong>.
-            </p>
+        {calidadInsights ? (
+          <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-4">
+            {calidadInsights.map((card, idx) => {
+              const tone = CALIDAD_TONE_CLASSES[card.tone] || CALIDAD_TONE_CLASSES.slate;
+              return (
+                <div key={idx} className={`p-3.5 border rounded-lg space-y-1 ${tone.wrap}`}>
+                  <span className={`text-[9px] font-mono font-extrabold uppercase tracking-wider block ${tone.tag}`}>{card.tag}</span>
+                  <p className="text-[11px] text-slate-350 leading-relaxed font-sans">{card.text}</p>
+                </div>
+              );
+            })}
           </div>
-
-          <div className="p-3.5 bg-pink-950/15 border border-pink-900/30 rounded-lg space-y-1">
-            <span className="text-[9px] font-mono text-pink-400 font-extrabold uppercase tracking-wider block">Molde Bajo Lupa</span>
-            <p className="text-[11px] text-slate-350 leading-relaxed font-sans">
-              El modelo <strong className="text-white">{modeloCritico}</strong> registra la mayor desviación técnica de inyección EVA, provocando rebaba/porosidades.
-            </p>
-          </div>
-
-          <div className="p-3.5 bg-amber-950/15 border border-amber-900/30 rounded-lg space-y-1">
-            <span className="text-[9px] font-mono text-amber-500 font-extrabold uppercase tracking-wider block">Máquina Crítica</span>
-            <p className="text-[11px] text-slate-350 leading-relaxed font-sans">
-              La máquina <strong className="text-white">{maquinaBandaCritica}</strong> concentra el mayor defecto registrado en FDB/OCR.
-            </p>
-          </div>
-
-          <div className="p-3.5 bg-indigo-950/15 border border-indigo-900/40 rounded-lg space-y-1">
-            <span className="text-[9px] font-mono text-indigo-400 font-extrabold uppercase tracking-wider block">Banda & Detallado</span>
-            <p className="text-[11px] text-slate-350 leading-relaxed font-sans">
-              La estación <strong className="text-white">Banda Detalle-A</strong> presenta variabilidad en lijado, ocasionando retrabajo/segundas cosméticas.
-            </p>
-          </div>
-
-          <div className="p-3.5 bg-cyan-950/15 border border-cyan-900/30 rounded-lg space-y-1">
-            <span className="text-[9px] font-mono text-cyan-400 font-extrabold uppercase tracking-wider block">Auditoría / Turno</span>
-            <p className="text-[11px] text-slate-350 leading-relaxed font-sans">
-              La inspector <strong className="text-white">Ins. Patricia Ruiz</strong> en <strong className="text-white">Turno 3 (Nocturno)</strong> reporta mayor precisión en mermas críticas.
-            </p>
-          </div>
-
-        </div>
+        ) : (
+          <p className="text-[11px] text-slate-500 italic font-sans">
+            Pulsa «Generar insights» para calcular el diagnóstico (defecto recurrente, modelo y máquina críticos, turno y tasas) sobre los registros del corte actual. No se muestra información que el sistema no registre.
+          </p>
+        )}
       </div>
 
       {/* 3. CONSOLA DE COMPONENTES RECHARTS CON TAB SWITCHER (10 TOTAL GRAPHICS) */}
@@ -7189,7 +7809,7 @@ export const CalidadView: React.FC = () => {
 
         {/* Tab 1: Pareto & Áreas */}
         {chartTab === 'pareto-areas' && (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             
             {/* Pareto de Defectos */}
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
@@ -7198,14 +7818,14 @@ export const CalidadView: React.FC = () => {
                 <span className="text-[9px] bg-slate-950 text-pink-400 px-1 py-0.5 rounded leading-none">Voz General</span>
               </h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Representación ordenada de incidencias y % acumulado.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={paretoChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '7px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Fallas" fill="#ec4899" radius={[3, 3, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -7217,14 +7837,14 @@ export const CalidadView: React.FC = () => {
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">📐 Defectos por Área</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Distribución de mermas e incidencias por zona operativa.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={areaChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Defectivos" fill="#ef4444" radius={[3, 3, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -7236,14 +7856,14 @@ export const CalidadView: React.FC = () => {
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">👟 Defectos por Modelo</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Volumen absoluto de calzado defectuoso por molde.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={modelChartData.slice(0, 6)} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '7px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Defectivos" fill="#06b6d4" radius={[3, 3, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -7255,14 +7875,14 @@ export const CalidadView: React.FC = () => {
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">🎨 Defectos por Color</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Anomalías presentadas por pigmentación pigmentación.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={colorChartData.slice(0, 6)} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Defectivos" fill="#a855f7" radius={[3, 3, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -7275,20 +7895,20 @@ export const CalidadView: React.FC = () => {
 
         {/* Tab 2: Dispositivos & Tallas */}
         {chartTab === 'device-specs' && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             
             {/* Defectos por máquina */}
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">⚙️ Defectos por Máquina Inyectora</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Registro de desviaciones mecánicas en platos enfriadores.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={machineChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Defectivos" fill="#f59e0b" radius={[3, 3, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -7300,14 +7920,14 @@ export const CalidadView: React.FC = () => {
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">〰️ Defectos por Banda de Detalle</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Mermas de rebabas y deslices de lijas por estación.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={bandChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Defectivos" fill="#ec4899" radius={[3, 3, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -7319,14 +7939,14 @@ export const CalidadView: React.FC = () => {
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">📏 Defectos por Talla Comercial</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Comportamiento contractivo de EVA según el tamaño de horma.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={tallaChartData.slice(0, 10)} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Defectivos" fill="#14b8a6" radius={[3, 3, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -7339,20 +7959,20 @@ export const CalidadView: React.FC = () => {
 
         {/* Tab 3: Calidad & Tendencias */}
         {chartTab === 'trends-rates' && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             
             {/* Primeras vs segundas */}
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">⚖️ Primeras vs Segundas por Modelo</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Contraste directo de volumen comercial de Primer Grado vs Cosméticas.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={primeVsSecChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '7px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Primeras" fill="#10b981" />
                     <RechartsBar dataKey="Segundas" fill="#f59e0b" />
                   </RechartsBarChart>
@@ -7365,14 +7985,14 @@ export const CalidadView: React.FC = () => {
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md font-sans">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">📈 Tendencia de % Defectivo Diario</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight font-sans">Comportamiento diario de tasa de rechazo general.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsLineChart data={dailyTrendChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="date" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsLine type="monotone" dataKey="% Defectivo" stroke="#ef4444" strokeWidth={2.5} dot={{ r: 2.5 }} />
                   </RechartsLineChart>
                 </RechartsResponsiveContainer>
@@ -7384,14 +8004,14 @@ export const CalidadView: React.FC = () => {
             <div className="p-4 bg-slate-900 border border-slate-850 rounded-xl shadow-md">
               <h4 className="text-xs font-extrabold font-mono text-slate-350 uppercase mb-1">🧪 Reprocesos y Mermas</h4>
               <p className="text-[9px] text-slate-550 mb-3 leading-tight">Análisis de scrap definitivo (Merma) vs calzado recuperable.</p>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={weeklyRepMermChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#101a2b" />
                     <RechartsXAxis dataKey="date" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '7px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: '#020617', border: '1px solid #1e293b', fontSize: '9px' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', fontSize: '9px', color: '#0f172a' }} />
                     <RechartsBar dataKey="Reproceso" fill="#6366f1" stackId="stack" />
                     <RechartsBar dataKey="Merma" fill="#f43f5e" stackId="stack" />
                   </RechartsBarChart>
@@ -7424,6 +8044,8 @@ export const CalidadView: React.FC = () => {
         </div>
 
         <div className="overflow-x-auto rounded-lg border border-slate-900">
+          <PaginatedTable<(typeof filteredRecords)[number]> data={filteredRecords}>
+            {pageRows => (
           <table className="w-full text-left font-sans text-xs">
             <thead className="bg-slate-900 font-mono text-slate-450 uppercase text-[9px] tracking-wider border-b border-slate-800">
               <tr>
@@ -7449,7 +8071,7 @@ export const CalidadView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-900/40 bg-slate-950 font-mono">
-              {filteredRecords.map((rec, i) => {
+              {pageRows.map((rec, i) => {
                 
                 // Color status badge rules
                 // Verde: % defectivo <= 2%
@@ -7479,7 +8101,7 @@ export const CalidadView: React.FC = () => {
                     <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">{rec.maquinaOBanda}</td>
                     <td className="py-2.5 px-3 text-slate-400 font-sans whitespace-nowrap">{rec.inspector}</td>
                     <td className="py-2.5 px-3 text-slate-500 font-sans whitespace-nowrap">{rec.lider}</td>
-                    <td className="py-2.5 px-3 text-cyan-400 font-bold">{rec.lote}</td>
+                    <td className="py-2.5 px-3 text-cyan-400 font-bold">{loteDisplay(rec.lote)}</td>
                     <td className="py-2.5 px-3 text-white font-sans font-medium uppercase whitespace-nowrap">{rec.modelo}</td>
                     <td className="py-2.5 px-3 text-slate-400 font-sans whitespace-nowrap">{rec.color}</td>
                     <td className="py-2.5 px-3 text-right text-slate-350">T{rec.talla}</td>
@@ -7505,6 +8127,8 @@ export const CalidadView: React.FC = () => {
               })}
             </tbody>
           </table>
+            )}
+          </PaginatedTable>
         </div>
       </div>
 
@@ -7774,6 +8398,7 @@ export interface InjectionProductionRecord {
 }
 
 export const InyeccionView: React.FC = () => {
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const { currentTenant, addAuditLog, users, can, getGoalForAreaTurn } = useDashboard();
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [chartTab, setChartTab] = useState<'prod' | 'def' | 'eff'>('prod');
@@ -7806,7 +8431,7 @@ export const InyeccionView: React.FC = () => {
   const leaderOptions = activeResponsables;
 
   // Distinct filter states
-  const [filtroFecha, setFiltroFecha] = useState('');
+  const [filtroFecha, setFiltroFecha] = useState(() => todayPlantDate());
   const [filtroTurno, setFiltroTurno] = useState('');
   const [filtroMaquina, setFiltroMaquina] = useState('');
   const [filtroMolde, setFiltroMolde] = useState('');
@@ -7844,8 +8469,19 @@ export const InyeccionView: React.FC = () => {
     return true;
   });
 
+  // Producción REAL del área de inyección (escaneos de tarjeta viajera) para la fecha filtrada.
+  const [injProdData, setInjProdData] = useState<ErpOperationalResponse | null>(null);
+  useEffect(() => {
+    if (!backendEnabled) return;
+    let cancelled = false;
+    dashboardApi.erpOperativo(filtroFecha, filtroFecha)
+      .then(data => { if (!cancelled) setInjProdData(data); })
+      .catch(err => { console.warn('Inyección: ERP operativo fetch failed', err); });
+    return () => { cancelled = true; };
+  }, [filtroFecha]);
+
   const handleClearFilters = () => {
-    setFiltroFecha('');
+    setFiltroFecha(todayPlantDate());
     setFiltroTurno('');
     setFiltroMaquina('');
     setFiltroMolde('');
@@ -7895,11 +8531,10 @@ export const InyeccionView: React.FC = () => {
 
   // KPI Calculations
   const baseGoal = 15000;
-  const hoyDate = '2026-05-25';
   const selectedTurnCode = filtroTurno === '2' ? 'TARDE' : filtroTurno === '3' ? 'NOCHE' : 'MAÑANA';
   
-  // 1. Pares inyectados hoy matching standard 2026-05-25 or latest date
-  const recordsHoy = filteredRecords.filter(r => r.fecha === (filtroFecha || hoyDate));
+  // 1. Pares inyectados en la fecha filtrada, o hoy si el filtro fue limpiado
+  const recordsHoy = filteredRecords.filter(r => r.fecha === (filtroFecha || todayPlantDate()));
   const paresInyectadosHoy = recordsHoy.reduce((sum, r) => sum + r.totalInspeccionado, 0);
 
   // 2. Meta diaria
@@ -7978,20 +8613,9 @@ export const InyeccionView: React.FC = () => {
 
   // GRAPHICS DATA PROCESSINGS (HEAT / AMBER ORANGE INYECTION PALETTE)
 
-  // 1. Producción por hora en inyección (represented symmetrically as 10 proportional points)
-  const baseHourlyFactor = totalInspeccionadoScope / 16400;
-  const prodHourlyData = [
-    { hour: '06:00', 'Pares': Math.round(520 * baseHourlyFactor) },
-    { hour: '08:00', 'Pares': Math.round(780 * baseHourlyFactor) },
-    { hour: '10:00', 'Pares': Math.round(890 * baseHourlyFactor) },
-    { hour: '12:00', 'Pares': Math.round(810 * baseHourlyFactor) },
-    { hour: '14:00', 'Pares': Math.round(750 * baseHourlyFactor) },
-    { hour: '16:00', 'Pares': Math.round(790 * baseHourlyFactor) },
-    { hour: '18:00', 'Pares': Math.round(910 * baseHourlyFactor) },
-    { hour: '20:00', 'Pares': Math.round(850 * baseHourlyFactor) },
-    { hour: '22:00', 'Pares': Math.round(620 * baseHourlyFactor) },
-    { hour: '00:00', 'Pares': Math.round(480 * baseHourlyFactor) }
-  ];
+  // 1. Producción por hora en inyección — REAL desde los escaneos de la tarjeta viajera
+  //    (gen_por) que el backend agrega en productionHourly. Throughput del área, no WIP.
+  const prodHourlyData = hourlyProductionForArea(injProdData?.productionHourly, 'inyeccion');
 
   // 2. Producción por máquina
   const machineProdChartData = machineCards.map(m => ({
@@ -8073,22 +8697,10 @@ export const InyeccionView: React.FC = () => {
   return (
     <div className="space-y-6">
 
-      {/* HEADER CONTROL */}
-      <div id="inj_header_control" className="flex justify-between items-center bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-amber-500 uppercase tracking-widest font-bold block mb-1">
-            CONTROL INDUSTRIAL EVA INYECCIÓN
-          </span>
-          <h2 className="text-xl font-black font-sans text-slate-100 uppercase tracking-tight leading-none mb-1 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse"></span>
-            Aduana de Inyección y Eficiencia de Prensas
-          </h2>
-          <p className="text-xs text-slate-400 font-sans">
-            Optimización termodinámica, volumen de mermas, moldes EVA y control físico de prensado. Tenant actual: <strong className="text-slate-300">{currentTenant.name}</strong>.
-          </p>
-        </div>
+      {/* Module actions */}
+      <div id="inj_header_control" className="flex justify-end items-center flex-wrap gap-3" data-module-actions>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {can('inyeccion.create_log') && (
             <button 
               id="register_inj_report_btn"
@@ -8103,20 +8715,13 @@ export const InyeccionView: React.FC = () => {
       </div>
 
       {/* 1. FILTROS CONSOLIDADORES (11 PARAMS) */}
-      <div id="inj_filters_panel" className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-900 pb-3">
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-amber-500" />
-            <span className="text-xs font-mono text-slate-300 uppercase tracking-wider font-bold">Consola Integradora de Monitoreo Técnico</span>
-          </div>
-          <button 
-            onClick={handleClearFilters}
-            className="text-[10px] bg-slate-900 hover:bg-slate-850 px-2 py-1 text-slate-400 hover:text-white border border-slate-800 rounded font-mono transition flex items-center gap-1 cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3 text-amber-500" />
-            Limpiar Filtros
-          </button>
-        </div>
+      <CompactFilterPanel
+        id="inyeccion-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={handleClearFilters}
+        summary={`${filtroFecha || "Todas las fechas"} · ${filterSummary([filtroTurno, filtroMaquina, filtroMolde, filtroInspector, filtroLider, filtroModelo, filtroColor, filtroTalla, filtroLote, filtroDefecto], 'Todos')}`}
+      >
 
         <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
           
@@ -8282,7 +8887,7 @@ export const InyeccionView: React.FC = () => {
           </div>
 
         </div>
-      </div>
+      </CompactFilterPanel>
 
       {/* 2. KPIs SUPERIORES (12 REQUERIDOS DIRECTOS) */}
       <div id="inj_kpis_panel" className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
@@ -8469,15 +9074,15 @@ export const InyeccionView: React.FC = () => {
               <h4 className="text-xs font-black font-mono text-slate-350 uppercase mb-1">
                 ⏱️ Producción por Hora en Inyección
               </h4>
-              <p className="text-[9px] text-slate-550 mb-3">Distribución proporcional de vulcanizado EVA en 24 horas.</p>
-              <div className="h-56 overflow-x-auto">
+              <p className="text-[9px] text-slate-550 mb-3">Pares producidos por hora · escaneos reales de tarjeta viajera (FDB).</p>
+              <div className="h-[260px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsLineChart data={prodHourlyData} margin={{ top: 5, right: 10, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="hour" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsLine type="monotone" dataKey="Pares" stroke="#e11d48" strokeWidth={2.5} dot={{ fill: '#f59e0b' }} />
                   </RechartsLineChart>
                 </RechartsResponsiveContainer>
@@ -8490,15 +9095,15 @@ export const InyeccionView: React.FC = () => {
               <h4 className="text-xs font-black font-mono text-slate-350 uppercase mb-1">
                 ⚙️ Producción por Máquina Prensa
               </h4>
-              <p className="text-[9px] text-slate-550 mb-3">Volumen inspeccionado por celda termoplástica en el periodo.</p>
-              <div className="h-56 overflow-x-auto">
+              <p className="text-[9px] text-slate-550 mb-3">Detalle por máquina: captura manual — el FDB no registra máquina en el escaneo.</p>
+              <div className="h-[260px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={machineProdChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsBar dataKey="Pares" fill="#f59e0b" radius={[4, 4, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -8511,7 +9116,7 @@ export const InyeccionView: React.FC = () => {
 
         {/* Tab content 2: Defects & Pareto */}
         {chartTab === 'def' && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             
             {/* Chart 3: Defectos por máquina */}
             <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
@@ -8519,14 +9124,14 @@ export const InyeccionView: React.FC = () => {
                 ⚠️ Defectos por Máquina Prensa
               </h4>
               <p className="text-[9px] text-slate-550 mb-3 block truncate">Distribución absoluta de anormalidades físicas registradas.</p>
-              <div className="h-52 overflow-x-auto">
+              <div className="h-[260px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={machineDefChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsBar dataKey="Defectos" fill="#ef4444" radius={[4, 4, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -8540,14 +9145,14 @@ export const InyeccionView: React.FC = () => {
                 📉 Pareto de Defectos de Inyección
               </h4>
               <p className="text-[9px] text-slate-550 mb-3">Voz del cliente: Priorización 80/20 de pérdidas de inyección.</p>
-              <div className="h-52 overflow-x-auto">
+              <div className="h-[260px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={paretoDefectChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '7px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsBar dataKey="Pares" fill="#e11d48" radius={[4, 4, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -8561,14 +9166,14 @@ export const InyeccionView: React.FC = () => {
                 ⚖️ Primeras vs Segundas por Modelo
               </h4>
               <p className="text-[9px] text-slate-550 mb-3">Balance de grado comercial A vs B para modelos dominantes.</p>
-              <div className="h-52 overflow-x-auto">
+              <div className="h-[260px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={modelComparisonsChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsLegend style={{ fontSize: '8px' }} />
                     <RechartsBar dataKey="Primeras" fill="#10b981" radius={[3, 3, 0, 0]} />
                     <RechartsBar dataKey="Segundas" fill="#6366f1" radius={[3, 3, 0, 0]} />
@@ -8591,14 +9196,14 @@ export const InyeccionView: React.FC = () => {
                 📊 Eficiencia por Turno de Trabajo
               </h4>
               <p className="text-[9px] text-slate-550 mb-3">Porcentaje de primeras sobre volumen total procesado.</p>
-              <div className="h-56 font-mono overflow-x-auto">
+              <div className="h-[260px] font-mono overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={shiftEffChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '9px' }} />
                     <RechartsYAxis domain={[75, 100]} stroke="#5b6c80" style={{ fontSize: '9px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsBar dataKey="Eficiencia" fill="#3b82f6" radius={[4, 4, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -8612,14 +9217,14 @@ export const InyeccionView: React.FC = () => {
                 👟 Defectos por Talla de Calzado
               </h4>
               <p className="text-[9px] text-slate-550 mb-3">Concentración de mermas e incidencias por tamaño de molde.</p>
-              <div className="h-56 font-mono overflow-x-auto">
+              <div className="h-[260px] font-mono overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={tallaDefChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsBar dataKey="Hundimientos" fill="#d97706" radius={[4, 4, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -8706,7 +9311,7 @@ export const InyeccionView: React.FC = () => {
                   </div>
                   <div className="flex justify-between">
                     <span>Lote:</span>
-                    <strong className="text-cyan-400 truncate max-w-[80px]">{m.lote}</strong>
+                    <strong className="text-cyan-400 truncate max-w-[80px]">{loteDisplay(m.lote)}</strong>
                   </div>
                 </div>
 
@@ -8771,6 +9376,8 @@ export const InyeccionView: React.FC = () => {
 
         {/* Dynamic Responsive Table Wrapper */}
         <div className="overflow-x-auto w-full">
+          <PaginatedTable<(typeof filteredRecords)[number]> data={filteredRecords}>
+            {pageRows => (
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-900 text-slate-500 font-mono text-[9px] uppercase hover:bg-slate-900/20">
@@ -8794,7 +9401,7 @@ export const InyeccionView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-900/40 text-[11px] font-sans text-slate-300">
-              {filteredRecords.map((rec, idx) => {
+              {pageRows.map((rec, idx) => {
                 const pctDef = rec.totalInspeccionado > 0 ? Number(((rec.cantidad / rec.totalInspeccionado) * 100).toFixed(2)) : 0;
                 
                 // 5. COLOR ESTATUS RULES AS REQUESTED:
@@ -8823,7 +9430,7 @@ export const InyeccionView: React.FC = () => {
                     </td>
                     <td className="p-3 font-semibold font-mono text-slate-200 whitespace-nowrap">{rec.maquina}</td>
                     <td className="p-3 font-mono text-slate-400 text-[10px] whitespace-nowrap">{rec.molde}</td>
-                    <td className="p-3 font-mono font-bold text-cyan-400 whitespace-nowrap">{rec.lote}</td>
+                    <td className="p-3 font-mono font-bold text-cyan-400 whitespace-nowrap">{loteDisplay(rec.lote)}</td>
                     <td className="p-3 font-medium text-slate-200 whitespace-nowrap">{rec.modelo}</td>
                     <td className="p-3 text-slate-400 whitespace-nowrap">{rec.color}</td>
                     <td className="p-3 font-mono text-slate-400">{rec.talla}</td>
@@ -8856,6 +9463,8 @@ export const InyeccionView: React.FC = () => {
               })}
             </tbody>
           </table>
+            )}
+          </PaginatedTable>
         </div>
       </div>
 
@@ -9156,6 +9765,7 @@ export interface BandaProductionRecord {
 }
 
 export const BandaView: React.FC = () => {
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const { currentTenant, addAuditLog, users, can, getGoalForAreaTurn } = useDashboard();
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [chartTab, setChartTab] = useState<'prod' | 'def' | 'eff'>('prod');
@@ -9188,7 +9798,7 @@ export const BandaView: React.FC = () => {
   const leaderOptions = activeResponsables;
 
   // Distinct filter states
-  const [filtroFecha, setFiltroFecha] = useState('');
+  const [filtroFecha, setFiltroFecha] = useState(() => todayPlantDate());
   const [filtroTurno, setFiltroTurno] = useState('');
   const [filtroBanda, setFiltroBanda] = useState('');
   const [filtroInspector, setFiltroInspector] = useState('');
@@ -9224,8 +9834,19 @@ export const BandaView: React.FC = () => {
     return true;
   });
 
+  // Producción REAL del área de banda (escaneos de tarjeta viajera) para la fecha filtrada.
+  const [bandaProdData, setBandaProdData] = useState<ErpOperationalResponse | null>(null);
+  useEffect(() => {
+    if (!backendEnabled) return;
+    let cancelled = false;
+    dashboardApi.erpOperativo(filtroFecha, filtroFecha)
+      .then(data => { if (!cancelled) setBandaProdData(data); })
+      .catch(err => { console.warn('Banda: ERP operativo fetch failed', err); });
+    return () => { cancelled = true; };
+  }, [filtroFecha]);
+
   const handleClearFilters = () => {
-    setFiltroFecha('');
+    setFiltroFecha(todayPlantDate());
     setFiltroTurno('');
     setFiltroBanda('');
     setFiltroInspector('');
@@ -9277,9 +9898,8 @@ export const BandaView: React.FC = () => {
   const baseGoal = 12000;
   const selectedTurnCode = filtroTurno === '2' ? 'TARDE' : filtroTurno === '3' ? 'NOCHE' : 'MAÑANA';
   const metaDiariaBanda = getGoalForAreaTurn('banda', selectedTurnCode)?.metaTurno || baseGoal;
-  const hoyDate = '2026-05-25';
   
-  const recordsHoy = filteredRecords.filter(r => r.fecha === (filtroFecha || hoyDate));
+  const recordsHoy = filteredRecords.filter(r => r.fecha === (filtroFecha || todayPlantDate()));
   const paresProcesadosHoy = recordsHoy.reduce((sum, r) => sum + r.totalProcesado, 0);
   const cumplimientoMeta = metaDiariaBanda > 0 ? Number(((paresProcesadosHoy / metaDiariaBanda) * 100).toFixed(1)) : 0;
   const promedioParesPorHora = paresProcesadosHoy > 0 ? Math.round(paresProcesadosHoy / 8) : 0;
@@ -9341,14 +9961,9 @@ export const BandaView: React.FC = () => {
   const activeBandsCount = bandaCards.filter(b => b.estado === 'activa' || b.estado === 'saturada').length;
 
   // Hourly Line charts
-  const baseHourlyFactor = totalProcesadoScope / 12000;
-  const prodHourlyData = [
-    { hour: '06:00', 'Pares': Math.round(410 * baseHourlyFactor) },
-    { hour: '10:00', 'Pares': Math.round(750 * baseHourlyFactor) },
-    { hour: '14:00', 'Pares': Math.round(610 * baseHourlyFactor) },
-    { hour: '18:00', 'Pares': Math.round(730 * baseHourlyFactor) },
-    { hour: '22:00', 'Pares': Math.round(490 * baseHourlyFactor) }
-  ];
+  // Producción por hora en banda — REAL desde los escaneos de la tarjeta viajera (gen_por)
+  // que el backend agrega en productionHourly. Throughput del área, no WIP.
+  const prodHourlyData = hourlyProductionForArea(bandaProdData?.productionHourly, 'banda');
 
   const bandaProdChartData = bandaCards.map(b => ({ name: b.name, 'Pares': b.produccion }));
   const bandaDefChartData = bandaCards.map(b => ({ name: b.name, 'Defectos': b.defectos }));
@@ -9405,22 +10020,10 @@ export const BandaView: React.FC = () => {
   return (
     <div className="space-y-6">
 
-      {/* HEADER CONTROL */}
-      <div id="bnd_header_control" className="flex justify-between items-center bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-indigo-400 uppercase tracking-widest font-bold block mb-1">
-            CONTROL INDUSTRIAL EVA BANDA Y DETALLADO
-          </span>
-          <h2 className="text-xl font-black font-sans text-slate-100 uppercase tracking-tight leading-none mb-1 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-indigo-500 animate-pulse"></span>
-            Pantalla de Banda - Plastisol e Inspección
-          </h2>
-          <p className="text-xs text-slate-400 font-sans">
-            Validación de fijación de plastisoles, desbarbado, control de mermas e inspección. Tenant ID: <strong className="text-slate-300">{currentTenant.name}</strong>.
-          </p>
-        </div>
+      {/* Module actions */}
+      <div id="bnd_header_control" className="flex justify-end items-center flex-wrap gap-3" data-module-actions>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {can('banda.create_log') && (
             <button 
               id="register_bnd_report_btn"
@@ -9435,20 +10038,13 @@ export const BandaView: React.FC = () => {
       </div>
 
       {/* 1. FILTROS CONSOLIDADORES */}
-      <div id="bnd_filters_panel" className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-900 pb-2">
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-indigo-400" />
-            <span className="text-xs font-mono text-slate-300 uppercase tracking-wider font-bold">Consola de Filtros de Banda</span>
-          </div>
-          <button 
-            onClick={handleClearFilters}
-            className="text-[10px] bg-slate-900 hover:bg-slate-850 px-2 py-1 text-slate-400 hover:text-white border border-slate-800 rounded font-mono transition flex items-center gap-1 cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3 text-indigo-400" />
-            Limpiar Filtros
-          </button>
-        </div>
+      <CompactFilterPanel
+        id="banda-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={handleClearFilters}
+        summary={`${filtroFecha || "Todas las fechas"} · ${filterSummary([filtroTurno, filtroBanda, filtroInspector, filtroLider, filtroModelo, filtroColor, filtroTalla, filtroLote, filtroDefecto, filtroEstatus], 'Todos')}`}
+      >
 
         <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
           <div className="space-y-1">
@@ -9541,7 +10137,7 @@ export const BandaView: React.FC = () => {
             </select>
           </div>
         </div>
-      </div>
+      </CompactFilterPanel>
 
       {/* 2. KPIs SUPERIORES */}
       <div id="bnd_kpis_panel" className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-4">
@@ -9652,7 +10248,7 @@ export const BandaView: React.FC = () => {
                   <span>Color:</span> <strong className="text-slate-200">{bCard.color}</strong>
                 </div>
                 <div className="flex justify-between border-b border-slate-905 pb-1">
-                  <span>Lote:</span> <strong className="text-amber-500">{bCard.lote}</strong>
+                  <span>Lote:</span> <strong className="text-amber-500">{loteDisplay(bCard.lote)}</strong>
                 </div>
                 <div className="flex justify-between border-b border-slate-905 pb-1">
                   <span>Producción turno:</span> <strong className="text-slate-200">{bCard.produccion.toLocaleString()}</strong>
@@ -9706,14 +10302,15 @@ export const BandaView: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
               <h4 className="text-[11px] font-mono text-slate-300 uppercase font-black mb-2">⏱️ Producción por hora en banda</h4>
-              <div className="h-44 overflow-x-auto">
+              <p className="text-[9px] text-slate-550 mb-2">Pares producidos por hora · escaneos reales de tarjeta viajera (FDB).</p>
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsLineChart data={prodHourlyData} margin={{ top: 5, right: 10, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="hour" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsLine type="monotone" dataKey="Pares" stroke="#6366f1" strokeWidth={2} dot={{ fill: '#818cf8' }} />
                   </RechartsLineChart>
                 </RechartsResponsiveContainer>
@@ -9723,14 +10320,15 @@ export const BandaView: React.FC = () => {
 
             <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
               <h4 className="text-[11px] font-mono text-slate-300 uppercase font-black mb-2">⚙️ Producción por banda</h4>
-              <div className="h-44 overflow-x-auto">
+              <p className="text-[9px] text-slate-550 mb-2">Detalle por banda: captura manual — el FDB no registra banda en el escaneo.</p>
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={bandaProdChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsBar dataKey="Pares" fill="#818cf8" radius={[4, 4, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -9744,14 +10342,14 @@ export const BandaView: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
               <h4 className="text-[11px] font-mono text-slate-300 uppercase font-black mb-2">⚠️ Defectos por banda</h4>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={bandaDefChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsBar dataKey="Defectos" fill="#f43f5e" radius={[4, 4, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -9761,14 +10359,14 @@ export const BandaView: React.FC = () => {
 
             <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
               <h4 className="text-[11px] font-mono text-slate-300 uppercase font-black mb-2">📈 Pareto de defectos en banda</h4>
-              <div className="h-44 overflow-x-auto">
+              <div className="h-[240px] overflow-x-auto">
                 <div className="w-full min-w-[300px] h-full">
                 <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <RechartsBarChart data={paretoDefectChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                     <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                     <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '7px' }} />
                     <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                    <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                    <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                     <RechartsBar dataKey="Pares" fill="#ec4899" radius={[4, 4, 0, 0]} />
                   </RechartsBarChart>
                 </RechartsResponsiveContainer>
@@ -9783,14 +10381,14 @@ export const BandaView: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
                 <h4 className="text-[11px] font-mono text-slate-300 uppercase font-black mb-2">⚖️ Primeras vs segundas por modelo</h4>
-                <div className="h-44 overflow-x-auto">
+                <div className="h-[240px] overflow-x-auto">
                   <div className="w-full min-w-[300px] h-full">
                   <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                     <RechartsBarChart data={modelComparisonsChartData} margin={{ top: 5, right: 10, left: -25, bottom: 5 }}>
                       <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                       <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                       <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                      <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                      <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                       <RechartsLegend wrapperStyle={{ fontSize: '9px' }} />
                       <RechartsBar dataKey="Primeras" fill="#10b981" radius={[2, 2, 0, 0]} />
                       <RechartsBar dataKey="Segundas" fill="#6366f1" radius={[2, 2, 0, 0]} />
@@ -9802,14 +10400,14 @@ export const BandaView: React.FC = () => {
 
               <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
                 <h4 className="text-[11px] font-mono text-slate-300 uppercase font-black mb-2">🧵 Defectos por modelo</h4>
-                <div className="h-44 overflow-x-auto">
+                <div className="h-[240px] overflow-x-auto">
                   <div className="w-full min-w-[300px] h-full">
                   <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                     <RechartsBarChart data={modelDefectChartData} margin={{ top: 5, right: 10, left: -25, bottom: 5 }}>
                       <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                       <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                       <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                      <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                      <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                       <RechartsBar dataKey="Defectos" fill="#f43f5e" radius={[4, 4, 0, 0]} />
                     </RechartsBarChart>
                   </RechartsResponsiveContainer>
@@ -9821,14 +10419,14 @@ export const BandaView: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
                 <h4 className="text-[11px] font-mono text-slate-300 uppercase font-black mb-2">🎨 Defectos por color</h4>
-                <div className="h-44 overflow-x-auto">
+                <div className="h-[240px] overflow-x-auto">
                   <div className="w-full min-w-[300px] h-full">
                   <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                     <RechartsBarChart data={colorDefectChartData} margin={{ top: 5, right: 10, left: -25, bottom: 5 }}>
                       <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                       <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                       <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                      <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                      <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                       <RechartsBar dataKey="Defectos" fill="#8b5cf6" radius={[4, 4, 0, 0]} />
                     </RechartsBarChart>
                   </RechartsResponsiveContainer>
@@ -9838,14 +10436,14 @@ export const BandaView: React.FC = () => {
 
               <div className="p-4 bg-slate-900/60 border border-slate-850 rounded-xl">
                 <h4 className="text-[11px] font-mono text-slate-300 uppercase font-black mb-2">📈 Tendencia de % defectivo</h4>
-                <div className="h-44 overflow-x-auto">
+                <div className="h-[240px] overflow-x-auto">
                   <div className="w-full min-w-[300px] h-full">
                   <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                     <RechartsLineChart data={trendChartData} margin={{ top: 5, right: 10, left: -25, bottom: 5 }}>
                       <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1c2436" />
                       <RechartsXAxis dataKey="name" stroke="#5b6c80" style={{ fontSize: '8px' }} />
                       <RechartsYAxis stroke="#5b6c80" style={{ fontSize: '8px' }} />
-                      <RechartsTooltip contentStyle={{ backgroundColor: 'rgba(2, 6, 23, 0.9)', borderColor: '#1e293b' }} />
+                      <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                       <RechartsLine type="monotone" dataKey="% Defectivo" stroke="#f43f5e" strokeWidth={2} dot={{ fill: '#3b82f6' }} />
                     </RechartsLineChart>
                   </RechartsResponsiveContainer>
@@ -9872,6 +10470,8 @@ export const BandaView: React.FC = () => {
         </div>
 
         <div className="overflow-x-auto w-full border border-slate-900 rounded-lg">
+          <PaginatedTable<(typeof filteredRecords)[number]> data={filteredRecords}>
+            {pageRows => (
           <table className="w-full text-left border-collapse text-[11px] font-mono">
             <thead>
               <tr className="bg-slate-900 border-b border-slate-800 text-slate-400 font-bold uppercase tracking-wider text-[9px]">
@@ -9904,7 +10504,7 @@ export const BandaView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                filteredRecords.slice(0, 35).map((rec, idx) => {
+                pageRows.map((rec, idx) => {
                   const pctDef = rec.totalProcesado > 0 ? Number(((rec.cantidadDefecto / rec.totalProcesado) * 100).toFixed(1)) : 0;
                   return (
                     <tr key={idx} className="hover:bg-slate-900/50 transition border-b border-slate-900/40 text-slate-300">
@@ -9913,7 +10513,7 @@ export const BandaView: React.FC = () => {
                       <td className="p-3 whitespace-nowrap font-bold text-indigo-400">{rec.banda}</td>
                       <td className="p-3 whitespace-nowrap text-[10px] text-slate-300">{rec.inspector}</td>
                       <td className="p-3 whitespace-nowrap text-[10px] text-slate-400">{rec.lider}</td>
-                      <td className="p-3 whitespace-nowrap text-amber-500 font-bold">{rec.lote}</td>
+                      <td className="p-3 whitespace-nowrap text-amber-500 font-bold">{loteDisplay(rec.lote)}</td>
                       <td className="p-3 whitespace-nowrap font-sans text-slate-200 font-medium">{rec.modelo}</td>
                       <td className="p-3 whitespace-nowrap">{rec.color}</td>
                       <td className="p-3 text-center text-slate-300 font-bold">{rec.talla}</td>
@@ -9937,6 +10537,8 @@ export const BandaView: React.FC = () => {
               )}
             </tbody>
           </table>
+            )}
+          </PaginatedTable>
         </div>
       </div>
 
@@ -10127,6 +10729,7 @@ export interface AduanaLiberationRecord {
 }
 
 export const AduanaLiberacionView: React.FC = () => {
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const { currentTenant, addAuditLog } = useDashboard();
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [selectedRecordId, setSelectedRecordId] = useState<string>('');
@@ -10167,7 +10770,7 @@ export const AduanaLiberacionView: React.FC = () => {
   const [formValidationMsg, setFormValidationMsg] = useState<string | null>(null);
 
   // Filters State
-  const [filtroFecha, setFiltroFecha] = useState('');
+  const [filtroFecha, setFiltroFecha] = useState(() => todayPlantDate());
   const [filtroCliente, setFiltroCliente] = useState('');
   const [filtroOC, setFiltroOC] = useState('');
   const [filtroLote, setFiltroLote] = useState('');
@@ -10209,7 +10812,7 @@ export const AduanaLiberacionView: React.FC = () => {
   });
 
   const clearFilters = () => {
-    setFiltroFecha('');
+    setFiltroFecha(todayPlantDate());
     setFiltroCliente('');
     setFiltroOC('');
     setFiltroLote('');
@@ -10225,9 +10828,10 @@ export const AduanaLiberacionView: React.FC = () => {
   const selectedRecord = records.find(r => r.id === selectedRecordId) || records[0];
 
   // KPIs calculations
+  const currentPlantDate = todayPlantDate();
   const totalLotes = filteredRecords.length;
   const totalPares = filteredRecords.reduce((sum, r) => sum + r.totalPares, 0);
-  const lotesLiberadosHoy = filteredRecords.filter(r => r.estatus === 'liberado' && r.fecha === '2026-05-25').length;
+  const lotesLiberadosHoy = filteredRecords.filter(r => r.estatus === 'liberado' && r.fecha === currentPlantDate).length;
   const lotesPendientesVal = filteredRecords.filter(r => r.estatus === 'pendiente').length;
   const lotesBloqueados = filteredRecords.filter(r => r.estatus === 'bloqueado').length;
   
@@ -10262,9 +10866,11 @@ export const AduanaLiberacionView: React.FC = () => {
 
     setFormValidationMsg(null);
 
+    const recordDate = todayPlantDate();
+    const nowStr = plantDateTime();
     const newRec: AduanaLiberationRecord = {
       id: `ADU-LOT-${new Date().toISOString().replace(/[-:T]/g, '').slice(2, 8)}-${Math.floor(10 + Math.random() * 90)}`,
-      fecha: '2026-05-25',
+      fecha: recordDate,
       cliente: formCliente,
       oc: formOC,
       lote: formLote,
@@ -10282,7 +10888,7 @@ export const AduanaLiberacionView: React.FC = () => {
       estatus: 'liberado',
       observaciones: formObservaciones,
       historial: [
-        { fecha: '2026-05-25 18:57', accion: 'Registrado directamente y Liberado', usuario: formResponsable }
+        { fecha: nowStr, accion: 'Registrado directamente y Liberado', usuario: formResponsable }
       ]
     };
 
@@ -10313,7 +10919,7 @@ export const AduanaLiberacionView: React.FC = () => {
       if (!selectedRecord.muestraValidada) missingComponents.push('Muestra Física Validada [NO]');
 
       setFeedbackMessage({
-        text: `Error de Aduana: No se puede liberar el lote ${selectedRecord.lote} porque contiene validaciones críticas no cumplidas: ${missingComponents.join(', ')}.`,
+        text: `Error de Aduana: No se puede liberar el lote ${loteDisplay(selectedRecord.lote)} porque contiene validaciones críticas no cumplidas: ${missingComponents.join(', ')}.`,
         type: 'refused'
       });
       addAuditLog('QUALITY', 'LIBERATION_REFUSED', `Intento fallido de liberar lote con faltantes: ${selectedRecord.id}`);
@@ -10321,7 +10927,7 @@ export const AduanaLiberacionView: React.FC = () => {
     }
 
     // Success action
-    const nowStr = '2026-05-25 18:57';
+    const nowStr = plantDateTime();
     const updatedRecords = records.map(r => {
       if (r.id === selectedRecord.id) {
         return {
@@ -10337,9 +10943,9 @@ export const AduanaLiberacionView: React.FC = () => {
     });
 
     setRecords(updatedRecords);
-    addAuditLog('QUALITY', 'RELEASE_ADUANA_BATCH', `Lote ${selectedRecord.lote} liberado exitosamente hacia Logística`);
+    addAuditLog('QUALITY', 'RELEASE_ADUANA_BATCH', `Lote ${loteDisplay(selectedRecord.lote)} liberado exitosamente hacia Logística`);
     setFeedbackMessage({
-      text: `Lote ${selectedRecord.lote} liberado al 100% y enviado a embarques.`,
+      text: `Lote ${loteDisplay(selectedRecord.lote)} liberado al 100% y enviado a embarques.`,
       type: 'success'
     });
     setTimeout(() => setFeedbackMessage(null), 5000);
@@ -10349,7 +10955,7 @@ export const AduanaLiberacionView: React.FC = () => {
   const handleBlock = () => {
     if (!selectedRecord) return;
 
-    const nowStr = '2026-05-25 18:57';
+    const nowStr = plantDateTime();
     const updatedRecords = records.map(r => {
       if (r.id === selectedRecord.id) {
         return {
@@ -10365,9 +10971,9 @@ export const AduanaLiberacionView: React.FC = () => {
     });
 
     setRecords(updatedRecords);
-    addAuditLog('QUALITY', 'BLOCK_ADUANA_BATCH', `Lote ${selectedRecord.lote} bloqueado en aduanas temporalmente`);
+    addAuditLog('QUALITY', 'BLOCK_ADUANA_BATCH', `Lote ${loteDisplay(selectedRecord.lote)} bloqueado en aduanas temporalmente`);
     setFeedbackMessage({
-      text: `El lote ${selectedRecord.lote} ha sido marcado como BLOQUEADO temporalmente.`,
+      text: `El lote ${loteDisplay(selectedRecord.lote)} ha sido marcado como BLOQUEADO temporalmente.`,
       type: 'success'
     });
     setTimeout(() => setFeedbackMessage(null), 5500);
@@ -10377,7 +10983,7 @@ export const AduanaLiberacionView: React.FC = () => {
   const handleCorrection = () => {
     if (!selectedRecord) return;
 
-    const nowStr = '2026-05-25 18:57';
+    const nowStr = plantDateTime();
     const updatedRecords = records.map(r => {
       if (r.id === selectedRecord.id) {
         return {
@@ -10393,7 +10999,7 @@ export const AduanaLiberacionView: React.FC = () => {
     });
 
     setRecords(updatedRecords);
-    addAuditLog('QUALITY', 'REVISION_REQUESTED', `Corrección solicitada para Lote ${selectedRecord.lote}`);
+    addAuditLog('QUALITY', 'REVISION_REQUESTED', `Corrección solicitada para Lote ${loteDisplay(selectedRecord.lote)}`);
     setFeedbackMessage({
       text: `Estado cambiado a Pendiente. Notificación de corrección enviada a preacabados.`,
       type: 'success'
@@ -10404,22 +11010,10 @@ export const AduanaLiberacionView: React.FC = () => {
   return (
     <div className="space-y-6">
 
-      {/* HEADER SECTION */}
-      <div id="adu_header_panel" className="bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex justify-between items-center flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-cyan-400 uppercase tracking-widest font-bold block mb-1">
-            MÓDULO DE ADUANA INDUSTRIAL DE PREACABADOS
-          </span>
-          <h2 className="text-xl font-black font-sans text-slate-100 uppercase tracking-tight leading-none mb-1 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse"></span>
-            Aduana / Liberación de Lotes
-          </h2>
-          <p className="text-xs text-slate-400 font-sans">
-            Inspección formal de lotes de banda, habilitación de muestras maestras y validación de entregas completas.
-          </p>
-        </div>
+      {/* Module actions */}
+      <div id="adu_header_panel" className="flex justify-end items-center flex-wrap gap-3" data-module-actions>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button 
             id="new_liberation_btn"
             onClick={() => {
@@ -10503,20 +11097,13 @@ export const AduanaLiberacionView: React.FC = () => {
       </div>
 
       {/* 2. CONSOLA DE FILTROS */}
-      <div id="adu_filters_panel" className="bg-slate-950 border border-slate-900 rounded-xl p-4.5 shadow-2xl space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-900 pb-2">
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-cyan-400" />
-            <span className="text-xs font-mono text-slate-300 uppercase tracking-wider font-bold">Consola de Filtros de Aduana</span>
-          </div>
-          <button 
-            onClick={clearFilters}
-            className="text-[10px] bg-slate-900 hover:bg-slate-850 px-2.5 py-1 text-slate-400 hover:text-white border border-slate-800 rounded font-mono transition flex items-center gap-1 cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3 text-cyan-400" />
-            Limpiar Filtros
-          </button>
-        </div>
+      <CompactFilterPanel
+        id="aduana-liberacion-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={clearFilters}
+        summary={`${filtroFecha || "Todas las fechas"} · ${filterSummary([filtroCliente, filtroOC, filtroLote, filtroModelo, filtroColor, filtroResponsable, filtroEstatus, filtroPedidoCompleto, filtroColorValidado, filtroMuestraValidada], 'Todos')}`}
+      >
 
         <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3">
           <div className="space-y-1">
@@ -10604,7 +11191,7 @@ export const AduanaLiberacionView: React.FC = () => {
             </select>
           </div>
         </div>
-      </div>
+      </CompactFilterPanel>
 
       {/* CORE SPLIT SCREEN LAYOUT (TABLA DE LUZ & DETALLE DE CONTROL) */}
       <div id="aduana_core_grid" className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -10624,7 +11211,9 @@ export const AduanaLiberacionView: React.FC = () => {
           </div>
 
           <div className="overflow-x-auto w-full border border-slate-900 rounded-lg">
-            <table className="w-full text-left border-collapse text-[11px] font-sans">
+            <PaginatedTable<(typeof filteredRecords)[number]> data={filteredRecords}>
+            {pageRows => (
+          <table className="w-full text-left border-collapse text-[11px] font-sans">
               <thead>
                 <tr className="bg-slate-900/80 border-b border-slate-850 text-slate-400 font-mono text-[9px] uppercase tracking-wider">
                   <th className="py-2.5 px-3">Fecha</th>
@@ -10647,7 +11236,7 @@ export const AduanaLiberacionView: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  filteredRecords.map(item => {
+                  pageRows.map(item => {
                     const isSelected = selectedRecord?.id === item.id;
                     return (
                       <tr 
@@ -10660,8 +11249,8 @@ export const AduanaLiberacionView: React.FC = () => {
                         <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap font-mono">{item.fecha.split('-').slice(1).join('/')}</td>
                         <td className="py-2.5 px-3 font-semibold text-slate-200">{item.cliente}</td>
                         <td className="py-2.5 px-3 text-slate-400 font-mono">{item.oc}</td>
-                        <td className="py-2.5 px-3 text-amber-500 font-bold font-mono">{item.lote}</td>
-                        <td className="py-2.5 px-3 text-slate-400 font-mono">{item.tarjetaViajera}</td>
+                        <td className="py-2.5 px-3 text-amber-500 font-bold font-mono">{loteDisplay(item.lote)}</td>
+                        <td className="py-2.5 px-3 text-slate-400 font-mono">{loteDisplay(item.tarjetaViajera)}</td>
                         <td className="py-2.5 px-3">
                           <span className="text-slate-200 font-medium block">{item.modelo}</span>
                           <span className="text-slate-500 text-[10px]">{item.color}</span>
@@ -10700,6 +11289,8 @@ export const AduanaLiberacionView: React.FC = () => {
                 )}
               </tbody>
             </table>
+            )}
+          </PaginatedTable>
           </div>
         </div>
 
@@ -10753,7 +11344,7 @@ export const AduanaLiberacionView: React.FC = () => {
                   </div>
                   <div>
                     <span>Lote de Banda:</span>
-                    <strong className="block text-amber-500">{selectedRecord.lote}</strong>
+                    <strong className="block text-amber-500">{loteDisplay(selectedRecord.lote)}</strong>
                   </div>
                 </div>
 
@@ -10764,7 +11355,7 @@ export const AduanaLiberacionView: React.FC = () => {
                   </div>
                   <div>
                     <span>Tarjeta Viajera:</span>
-                    <strong className="block text-cyan-400">{selectedRecord.tarjetaViajera}</strong>
+                    <strong className="block text-cyan-400">{loteDisplay(selectedRecord.tarjetaViajera)}</strong>
                   </div>
                 </div>
 
@@ -11172,19 +11763,91 @@ export interface EmbarqueRecord {
 }
 
 export const EmbarqueView: React.FC = () => {
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const { currentTenant, addAuditLog } = useDashboard();
   const [selectedPedidoId, setSelectedPedidoId] = useState<string>('');
   const [feedbackMessage, setFeedbackMessage] = useState<{ text: string; type: 'success' | 'info' } | null>(null);
+  const [operationalLoading, setOperationalLoading] = useState(backendEnabled);
+  const [operationalError, setOperationalError] = useState<string | null>(null);
 
   // Partial shipping flow input state
   const [partialShipAmount, setPartialShipAmount] = useState<number>(50);
   const [partialShipError, setPartialShipError] = useState<string | null>(null);
 
   const [records, setRecords] = useState<EmbarqueRecord[]>([]);
+  const [shippingData, setShippingData] = useState<ErpOperationalResponse | null>(null);
 
   useEffect(() => {
     setRecords([]);
     setSelectedPedidoId('');
+  }, [currentTenant.id]);
+
+  useEffect(() => {
+    if (!backendEnabled) return;
+    let cancelled = false;
+    const today = todayPlantDate();
+    setOperationalLoading(true);
+    setOperationalError(null);
+    dashboardApi.erpOperativo(today, today)
+      .then(data => {
+        if (cancelled) return;
+        setShippingData(data);
+        const exitByLot = new Map(data.productionHourly.filter(row => row.area === 'EMBARQUE').map(row => [row.lote || row.tarjetaViajera, row]));
+        const embarqueRecords = data.lotePipeline
+          .filter(batch => {
+            const stage = getBatchStageId(batch);
+            return batch.tenantId === currentTenant.id && (stage === 'embarque' || stage === 'facturacion' || exitByLot.has(batch.id));
+          })
+          .map((batch): EmbarqueRecord => {
+            const stage = getBatchStageId(batch);
+            const totalPares = getBatchPairs(batch);
+            const fechaMovimiento = dateInPlantTz(batch.ultimoEscaneo || batch.lastUpdate || batch.fechaAlta || new Date());
+            const fechaCompromiso = (batch.fechaCompromiso || '').slice(0, 10) || fechaMovimiento;
+            const exit = exitByLot.get(batch.id);
+            const delivered = Boolean(exit);
+            const overdue = !delivered && isPastDueDateOnly(fechaCompromiso, dateOnlyTime(new Date().toISOString()) ?? Date.now());
+            const paresEmbarcados = exit?.produccionReal ?? 0;
+
+            return {
+              id: batch.id,
+              fecha: fechaMovimiento,
+              cliente: batch.cliente || 'S/Cliente',
+              oc: batch.oc || 'N/A',
+              pedido: batch.orderId || 'S/Pedido',
+              lote: batch.idLote || batch.tarjetaViajera || batch.id,
+              modelo: batch.modelo || batch.modelName || 'S/Modelo',
+              color: batch.color || 'N/D',
+              totalParesPedido: totalPares,
+              paresListos: totalPares,
+              paresEmbarcados,
+              paresPendientes: Math.max(0, totalPares - paresEmbarcados),
+              fechaCompromiso,
+              fechaEmbarque: exit?.fecha,
+              estatus: delivered ? 'Embarcado completo' : stage === 'facturacion' ? 'Pendiente' : overdue ? 'Vencido' : 'Listo para embarque',
+              responsable: batch.responsableActual || batch.operatorId || 'Logística',
+              observaciones: batch.observaciones || (stage === 'embarque' ? 'Existencia en Embarque según estado actual BigZap.' : 'Estado Facturación en BigZap; las salidas se cuentan únicamente con escaneo de origen Embarque en la fecha consultada.'),
+              historial: [
+                {
+                  fecha: batch.ultimoEscaneo ? plantDateTime(new Date(batch.ultimoEscaneo)) : plantDateTime(),
+                  accion: delivered ? 'Lote cerrado/facturado en ERP.' : 'Lote recibido en embarque desde ERP.',
+                  usuario: batch.responsableActual || 'ERP BixApp'
+                }
+              ]
+            };
+          })
+          .sort((a, b) => b.fecha.localeCompare(a.fecha) || a.lote.localeCompare(b.lote));
+        setRecords(embarqueRecords);
+      })
+      .catch(err => {
+        if (!cancelled) {
+          console.warn('Embarque: ERP operativo fetch failed', err);
+          setOperationalError('Embarque');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setOperationalLoading(false);
+      });
+    return () => { cancelled = true; };
   }, [currentTenant.id]);
 
   // Filters state
@@ -11236,13 +11899,14 @@ export const EmbarqueView: React.FC = () => {
   };
 
   // KPIs calculations
+  const currentPlantDate = todayPlantDate();
   // Pares listos para embarque (pares terminados but not yet fully shipped)
-  const totalParesListosParaEmbarque = filteredRecords.reduce((sum, r) => sum + Math.max(0, r.paresListos - r.paresEmbarcados), 0);
+  const totalParesListosParaEmbarque = shippingData?.stagePipeline.find(row => row.stageId === 'embarque')?.pairs ?? 0;
   
-  // Pares embarcados hoy (pares embarcados on index day '2026-05-25')
-  const totalParesEmbarcadosHoy = filteredRecords.reduce((sum, r) => {
-    return sum + (r.fechaEmbarque === '2026-05-25' ? r.paresEmbarcados : 0);
-  }, 0);
+  // Pares embarcados hoy en fecha de planta
+  const totalParesEmbarcadosHoy = (shippingData?.productionHourly ?? [])
+    .filter(row => row.area === 'EMBARQUE' && row.fecha === currentPlantDate)
+    .reduce((sum, row) => sum + row.produccionReal, 0);
 
   const countCompletos = filteredRecords.filter(r => r.estatus === 'Embarcado completo').length;
   const countParciales = filteredRecords.filter(r => r.estatus === 'Embarque parcial').length;
@@ -11255,11 +11919,18 @@ export const EmbarqueView: React.FC = () => {
     ? Number(((countCompletos * 100) / (countCompletos + countVencidos || 1)).toFixed(1)) 
     : 100.0;
   
-  const avgCloseTimeHours = 12.8; // Standarized KPI metric for logging closing cycle
+  const closeTimeSamples = filteredRecords
+    .filter(r => r.estatus === 'Embarcado completo')
+    .map(r => hoursBetweenPlantDateTimes(r.fecha, r.fechaEmbarque))
+    .filter((hours): hours is number => hours !== null);
+  const avgCloseTimeHours = closeTimeSamples.length > 0
+    ? Number((closeTimeSamples.reduce((sum, hours) => sum + hours, 0) / closeTimeSamples.length).toFixed(1))
+    : 0;
 
   const handleMarkAsShipped = () => {
     if (!selectedRecord) return;
-    const nowStr = '2026-05-25 19:01';
+    const recordDate = todayPlantDate();
+    const nowStr = plantDateTime();
     
     const updated = records.map(r => {
       if (r.id === selectedRecord.id) {
@@ -11268,7 +11939,7 @@ export const EmbarqueView: React.FC = () => {
           paresEmbarcados: r.totalParesPedido,
           paresPendientes: 0,
           estatus: 'Embarcado completo' as const,
-          fechaEmbarque: '2026-05-25',
+          fechaEmbarque: recordDate,
           historial: [
             ...r.historial,
             { fecha: nowStr, accion: 'Embarque total completado y registrado', usuario: 'Jorge Ruiz (Logística)' }
@@ -11279,7 +11950,7 @@ export const EmbarqueView: React.FC = () => {
     });
 
     setRecords(updated);
-    addAuditLog('QUALITY', 'COMPLETE_SHIPMENT_DISPATCH', `Pedido: ${selectedRecord.pedido}, Lote: ${selectedRecord.lote} marcado como Embarcado completo`);
+    addAuditLog('QUALITY', 'COMPLETE_SHIPMENT_DISPATCH', `Pedido: ${selectedRecord.pedido}, Lote: ${loteDisplay(selectedRecord.lote)} marcado como Embarcado completo`);
     
     setFeedbackMessage({
       text: `Pedido ${selectedRecord.pedido} despachado al 100%. Se emitió el manifiesto de carga digital.`,
@@ -11305,7 +11976,8 @@ export const EmbarqueView: React.FC = () => {
       return;
     }
 
-    const nowStr = '2026-05-25 19:01';
+    const recordDate = todayPlantDate();
+    const nowStr = plantDateTime();
     const nextEmbarcados = selectedRecord.paresEmbarcados + amount;
     const nextPendientes = selectedRecord.totalParesPedido - nextEmbarcados;
     const isCompleted = nextPendientes === 0;
@@ -11317,7 +11989,7 @@ export const EmbarqueView: React.FC = () => {
           paresEmbarcados: nextEmbarcados,
           paresPendientes: nextPendientes,
           estatus: (isCompleted ? 'Embarcado completo' : 'Embarque parcial') as any,
-          fechaEmbarque: '2026-05-25',
+          fechaEmbarque: recordDate,
           historial: [
             ...r.historial,
             { fecha: nowStr, accion: `Despacho parcial registrado de: ${amount} pares`, usuario: 'Clara S. (Embarques)' }
@@ -11338,12 +12010,20 @@ export const EmbarqueView: React.FC = () => {
     setTimeout(() => setFeedbackMessage(null), 5000);
   };
 
+  if (backendEnabled && operationalLoading && records.length === 0) {
+    return <ModuleLoadingState label="Embarque" />;
+  }
+
+  if (backendEnabled && operationalError && records.length === 0) {
+    return <ModuleDataErrorState label={operationalError} />;
+  }
+
   // GRAPH DATA GATHERING
  
   // 1. Embarques por día (pares embarcados by date)
-  const uniqueFechasCompromiso = Array.from(new Set(records.map(r => r.fechaCompromiso))).sort() as string[];
+  const uniqueFechasCompromiso = Array.from(new Set(records.map(r => r.fechaEmbarque).filter(Boolean))).sort() as string[];
   const embarquesDiaChartData = uniqueFechasCompromiso.map(f => {
-    const pares = records.filter(r => r.fechaCompromiso === f).reduce((sum, r) => sum + r.paresEmbarcados, 0);
+    const pares = records.filter(r => r.fechaEmbarque === f).reduce((sum, r) => sum + r.paresEmbarcados, 0);
     return {
       fecha: f.split('-').slice(1).join('/'),
       pares: pares
@@ -11386,30 +12066,31 @@ export const EmbarqueView: React.FC = () => {
     };
   });
 
+  // 5b. Pares embarcados por mes
+  const paresEmbarcadosPorMes: { mes: string; pares: number }[] = (() => {
+    const map = new Map<string, number>();
+    records.forEach(r => {
+      const mes = (r.fechaEmbarque || '').slice(0, 7);
+      if (!mes) return;
+      map.set(mes, (map.get(mes) ?? 0) + (r.paresEmbarcados || 0));
+    });
+    return Array.from(map.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([mes, pares]) => ({ mes, pares }));
+  })();
+
   return (
     <div className="space-y-6">
 
-      {/* HEADER BAR */}
-      <div id="emb_header_panel" className="bg-slate-900 border border-slate-800 p-5 rounded-xl shadow-xl flex justify-between items-center flex-wrap gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-indigo-400 uppercase tracking-widest font-bold block mb-1">
-            MÓDULO DE EMBARQUE & LOGÍSTICA DE SALIDA
-          </span>
-          <h2 className="text-xl font-black font-sans text-slate-100 uppercase tracking-tight leading-none mb-1 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
-            Embarques y Manifiestos
-          </h2>
-          <p className="text-xs text-slate-400 font-sans">
-            Despachos, seguimiento de fecha compromiso, control de pares listos, embarques parciales y conformidad de cliente.
-          </p>
-        </div>
+      {/* Module actions */}
+      <div id="emb_header_panel" className="flex justify-end items-center flex-wrap gap-3" data-module-actions>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button 
             id="print_manifest_btn"
             onClick={() => {
-              addAuditLog('QUALITY', 'PRINT_SHIPPING_MANIFEST', `Impresión de manifiesto para lote ${selectedRecord?.lote || 'Global'}`);
-              alert(`🖨️ Generando manifiesto físico de aduanas y guía de transportista para Lote: ${selectedRecord?.lote || 'General'}`);
+              addAuditLog('QUALITY', 'PRINT_SHIPPING_MANIFEST', `Impresión de manifiesto para lote ${selectedRecord ? loteDisplay(selectedRecord.lote) : 'Global'}`);
+              alert(`🖨️ Generando manifiesto físico de aduanas y guía de transportista para Lote: ${selectedRecord ? loteDisplay(selectedRecord.lote) : 'General'}`);
             }}
             className="flex items-center gap-1.5 px-4.5 py-2 bg-emerald-600 hover:bg-emerald-555 text-slate-950 text-xs font-mono font-black rounded-lg transition border border-emerald-400 cursor-pointer"
           >
@@ -11441,13 +12122,13 @@ export const EmbarqueView: React.FC = () => {
         <div className="p-3 bg-slate-955 border border-slate-900 rounded-xl space-y-1 shadow-md">
           <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block tracking-wider">Pares Listos</span>
           <div className="text-lg font-bold font-mono text-cyan-400">{totalParesListosParaEmbarque.toLocaleString()}</div>
-          <span className="text-[8px] font-mono text-slate-600 block">Espera a cargar</span>
+          <span className="text-[8px] font-mono text-slate-600 block">Stock total actual BigZap</span>
         </div>
 
         <div className="p-3 bg-slate-955 border border-slate-900 rounded-xl space-y-1 shadow-md">
           <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block tracking-wider">Embarcado Hoy</span>
           <div className="text-lg font-bold font-mono text-emerald-400">{totalParesEmbarcadosHoy.toLocaleString()}</div>
-          <span className="text-[8px] font-mono text-slate-600 block">Egresados planta</span>
+          <span className="text-[8px] font-mono text-slate-600 block">Salidas escaneadas del área</span>
         </div>
 
         <div className="p-3 bg-slate-955 border border-slate-900 rounded-xl space-y-1 shadow-md">
@@ -11488,20 +12169,13 @@ export const EmbarqueView: React.FC = () => {
       </div>
 
       {/* 3. FILTROS ROW */}
-      <div id="emb_filters_panel" className="bg-slate-950 border border-slate-900 rounded-xl p-4.5 shadow-2xl space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-900 pb-2">
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-emerald-400" />
-            <span className="text-xs font-mono text-slate-300 uppercase tracking-wider font-bold">Filtros de Logística & Distribución</span>
-          </div>
-          <button 
-            onClick={clearFilters}
-            className="text-[10px] bg-slate-900 hover:bg-slate-850 px-2.5 py-1 text-slate-400 hover:text-white border border-slate-800 rounded font-mono transition flex items-center gap-1 cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3 text-emerald-400" />
-            Limpiar Filtros
-          </button>
-        </div>
+      <CompactFilterPanel
+        id="embarque-filters"
+        expanded={filtersExpanded}
+        onToggle={() => setFiltersExpanded(value => !value)}
+        onClear={clearFilters}
+        summary={`${filtroFecha || "Todas las fechas"} · ${filterSummary([filtroCliente, filtroOC, filtroPedido, filtroLote, filtroModelo, filtroColor, filtroEstatus, filtroFechaCompromiso, filtroResponsable], 'Todos')}`}
+      >
 
         <div className="grid grid-cols-2 md:grid-cols-5 xl:grid-cols-10 gap-3">
           <div className="space-y-1">
@@ -11573,7 +12247,7 @@ export const EmbarqueView: React.FC = () => {
             </select>
           </div>
         </div>
-      </div>
+      </CompactFilterPanel>
 
       {/* CORE GRID LAYOUT: TABLA & PANEL DETALLES */}
       <div id="emb_core_grid" className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -11593,7 +12267,9 @@ export const EmbarqueView: React.FC = () => {
           </div>
 
           <div className="overflow-x-auto w-full border border-slate-900 rounded-lg">
-            <table className="w-full text-left border-collapse text-[10px] font-sans">
+            <PaginatedTable<(typeof filteredRecords)[number]> data={filteredRecords}>
+            {pageRows => (
+          <table className="w-full text-left border-collapse text-[10px] font-sans">
               <thead>
                 <tr className="bg-slate-900/80 border-b border-slate-850 text-slate-400 font-mono text-[9px] uppercase tracking-wider">
                   <th className="py-2.5 px-2">Fecha</th>
@@ -11621,7 +12297,7 @@ export const EmbarqueView: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  filteredRecords.map(item => {
+                  pageRows.map(item => {
                     const isSelected = selectedRecord?.id === item.id;
                     const dateClean = item.fecha.split('-').slice(1).join('/');
                     const compClean = item.fechaCompromiso.split('-').slice(1).join('/');
@@ -11641,7 +12317,7 @@ export const EmbarqueView: React.FC = () => {
                         <td className="py-2.5 px-2 font-semibold text-slate-200">{item.cliente}</td>
                         <td className="py-2.5 px-2 font-mono text-slate-400">{item.oc}</td>
                         <td className="py-2.5 px-2 font-mono text-slate-300">{item.pedido}</td>
-                        <td className="py-2.5 px-2 text-amber-500 font-bold font-mono">{item.lote}</td>
+                        <td className="py-2.5 px-2 text-amber-500 font-bold font-mono">{loteDisplay(item.lote)}</td>
                         <td className="py-2.5 px-2 text-slate-200 font-sans">{item.modelo}</td>
                         <td className="py-2.5 px-2 text-slate-450">{item.color}</td>
                         <td className="py-2.5 px-2 text-right font-mono font-bold text-slate-350">{item.totalParesPedido}</td>
@@ -11668,6 +12344,8 @@ export const EmbarqueView: React.FC = () => {
                 )}
               </tbody>
             </table>
+            )}
+          </PaginatedTable>
           </div>
         </div>
 
@@ -11722,7 +12400,7 @@ export const EmbarqueView: React.FC = () => {
                 <div className="grid grid-cols-2 gap-3 text-[11px] font-mono border-b border-slate-850 pb-2">
                   <div>
                     <span className="text-slate-500 block">Lote Relacionado:</span>
-                    <strong className="text-amber-500 font-bold block">{selectedRecord.lote}</strong>
+                    <strong className="text-amber-500 font-bold block">{loteDisplay(selectedRecord.lote)}</strong>
                   </div>
                   <div>
                     <span className="text-slate-500 block">Modelo & Color:</span>
@@ -11760,54 +12438,7 @@ export const EmbarqueView: React.FC = () => {
                 </div>
               </div>
 
-              {/* SIMULATED BUTTON ACTIONS & PARTIAL WORKFLOWS */}
-              <div className="p-3 bg-slate-900/30 border border-slate-900 rounded-xl space-y-3">
-                <span className="text-[10px] font-mono text-slate-400 uppercase tracking-wider block font-bold">Mando Físico de Salida</span>
-                
-                <div className="grid grid-cols-1 gap-2">
-                  
-                  {/* Mark as Fully Shipped button */}
-                  <button 
-                    id="mark_full_shipped_btn"
-                    onClick={handleMarkAsShipped}
-                    disabled={selectedRecord.estatus === 'Embarcado completo'}
-                    className="w-full py-2 bg-emerald-600 hover:bg-emerald-550 disabled:bg-slate-800 text-slate-950 text-xs font-mono font-black rounded-lg transition border border-emerald-400 disabled:border-transparent disabled:text-slate-600 cursor-pointer text-center"
-                  >
-                    🚀 Marcar como Embarcado (Completo)
-                  </button>
-
-                  {/* Partial shipment mini control */}
-                  {selectedRecord.estatus !== 'Embarcado completo' && (
-                    <form onSubmit={handleRegisterPartialShipment} className="border-t border-slate-900 pt-3 space-y-2">
-                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
-                        <span>Registrar Embarque Parcial (prs):</span>
-                        <span className="text-rose-400">Pares pend: {selectedRecord.paresPendientes}</span>
-                      </div>
-                      
-                      <div className="flex gap-2">
-                        <input 
-                          type="number"
-                          value={partialShipAmount}
-                          onChange={(e) => setPartialShipAmount(Math.max(1, Number(e.target.value)))}
-                          max={selectedRecord.paresPendientes}
-                          min={1}
-                          className="w-full bg-slate-950 border border-slate-850 rounded p-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
-                        />
-                        <button
-                          id="submit_partial_ship_btn"
-                          type="submit"
-                          className="px-3 bg-amber-500 hover:bg-amber-450 text-slate-950 text-[11px] font-mono font-bold rounded transition cursor-pointer"
-                        >
-                          Despachar
-                        </button>
-                      </div>
-                      {partialShipError && (
-                        <p className="text-[10px] text-rose-400 font-mono italic">{partialShipError}</p>
-                      )}
-                    </form>
-                  )}
-                </div>
-              </div>
+              <p className="text-xs text-slate-500">Solo consulta BigZap. Los cambios de área y despachos se registran en el ERP y llegan por sincronización.</p>
 
               {/* TIMELINE HISTORIAL MOVIMIENTOS */}
               <div className="space-y-2">
@@ -11847,12 +12478,12 @@ export const EmbarqueView: React.FC = () => {
           <p className="text-[10px] text-slate-550">Compendio gráfico de OTIF, backlog y volúmenes embarcados.</p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           
           {/* Graffic 1: Embarques por día */}
           <div className="bg-slate-900 p-4.5 border border-slate-800 rounded-xl space-y-2 shadow-sm">
             <span className="text-[10px] font-mono font-black text-slate-400 uppercase block">1. Pares Embarcados por Día</span>
-            <div className="h-44 w-full overflow-x-auto">
+            <div className="h-[240px] w-full overflow-x-auto">
               <div className="w-full min-w-[300px] h-full">
               <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                 <RechartsLineChart data={embarquesDiaChartData} margin={{ top: 5, right: 10, left: -25, bottom: 5 }}>
@@ -11870,7 +12501,7 @@ export const EmbarqueView: React.FC = () => {
           {/* Graffic 2: Pedidos completos vs parciales */}
           <div className="bg-slate-900 p-4.5 border border-slate-800 rounded-xl space-y-2 shadow-sm">
             <span className="text-[10px] font-mono font-black text-slate-400 uppercase block">2. Pedidos Completos vs Parciales</span>
-            <div className="h-44 w-full overflow-x-auto">
+            <div className="h-[240px] w-full overflow-x-auto">
               <div className="w-full min-w-[300px] h-full">
               <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                 <RechartsBarChart data={completosVsParcialesData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
@@ -11888,7 +12519,7 @@ export const EmbarqueView: React.FC = () => {
           {/* Graffic 3: Cumplimiento por cliente */}
           <div className="bg-slate-900 p-4.5 border border-slate-800 rounded-xl space-y-2 shadow-sm">
             <span className="text-[10px] font-mono font-black text-slate-400 uppercase block">3. Cumplimiento OTIF por Cliente</span>
-            <div className="h-44 w-full overflow-x-auto">
+            <div className="h-[240px] w-full overflow-x-auto">
               <div className="w-full min-w-[300px] h-full">
               <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                 <RechartsBarChart data={cumplimientoClienteData} layout="vertical" margin={{ top: 5, right: 10, left: -15, bottom: 5 }}>
@@ -11906,7 +12537,7 @@ export const EmbarqueView: React.FC = () => {
           {/* Graffic 4: Pares embarcados por modelo */}
           <div className="bg-slate-900 p-4.5 border border-slate-800 rounded-xl space-y-2 shadow-sm">
             <span className="text-[10px] font-mono font-black text-slate-400 uppercase block">4. Pares Embarcados por Modelo</span>
-            <div className="h-44 w-full overflow-x-auto">
+            <div className="h-[240px] w-full overflow-x-auto">
               <div className="w-full min-w-[300px] h-full">
               <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                 <RechartsBarChart data={paresEmbarcadosModeloData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
@@ -11921,15 +12552,15 @@ export const EmbarqueView: React.FC = () => {
             </div>
           </div>
 
-          {/* Graffic 5: Backlog pendiente de embarque */}
+          {/* Gráfica 5: Pares embarcados por mes */}
           <div className="bg-slate-900 p-4.5 border border-slate-800 rounded-xl space-y-2 shadow-sm">
-            <span className="text-[10px] font-mono font-black text-slate-400 uppercase block">5. Backlog Pendiente por Cliente</span>
-            <div className="h-44 w-full overflow-x-auto">
+            <span className="text-[10px] font-mono font-black text-slate-400 uppercase block">5. Pares Embarcados por Mes</span>
+            <div className="h-[240px] w-full overflow-x-auto">
               <div className="w-full min-w-[300px] h-full">
               <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
-                <RechartsBarChart data={backlogPendienteClienteData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
+                <RechartsBarChart data={paresEmbarcadosPorMes} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                   <RechartsCartesianGrid strokeDasharray="3 3" stroke="#cbd5e1" />
-                  <RechartsXAxis dataKey="cliente" stroke="#475569" className="text-[9px] font-bold" />
+                  <RechartsXAxis dataKey="mes" stroke="#475569" className="text-[9px] font-bold" />
                   <RechartsYAxis stroke="#475569" className="text-[9px] font-bold" />
                   <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a' }} />
                   <RechartsBar dataKey="pares" fill="#be123c" radius={[4, 4, 0, 0]} />
@@ -11951,14 +12582,6 @@ export const EmbarqueView: React.FC = () => {
 export const OCRValidacionView: React.FC = () => {
   return (
     <div className="space-y-4">
-      <div className="bg-slate-900 border border-slate-805 p-4 rounded-lg">
-        <h2 className="text-lg font-black font-mono text-cyan-400 uppercase tracking-widest leading-none mb-1">
-          Visor de Reconocimiento de Datos (OCR)
-        </h2>
-        <p className="text-xs text-slate-500 font-sans">
-          Lector neural para etiquetas de inyección. Valida y compara contra las marcas de catálogo del ERP.
-        </p>
-      </div>
       <OCRValidation />
     </div>
   );
@@ -11971,20 +12594,29 @@ export const ReportesHistoricosView: React.FC = () => {
   // Producción por hora y movimientos reales (BixApp FDB → backend).
   const [erpProduccion, setErpProduccion] = useState<EjecutivoData['produccion']>([]);
   const [erpMovimientos, setErpMovimientos] = useState<MovimientoRow[]>([]);
+  const [erpLoading, setErpLoading] = useState(backendEnabled);
+  const [erpError, setErpError] = useState<string | null>(null);
   useEffect(() => {
     if (!backendEnabled) return;
     let cancelled = false;
-    const hoy = new Date();
-    const fechaFin = hoy.toISOString().slice(0, 10);
-    const fechaInicio = new Date(hoy.getTime() - 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const fechaFin = todayPlantDate();
+    const fechaInicio = fechaFin;
+    setErpLoading(true);
+    setErpError(null);
     dashboardApi.erpOperativo(fechaInicio, fechaFin)
       .then(data => {
         if (!cancelled) {
           setErpProduccion(data.productionHourly);
-          setErpMovimientos(data.movements.slice(0, 50));
+          setErpMovimientos(data.movements);
         }
       })
-      .catch(err => console.warn('Reportes: ERP operativo fetch failed', err));
+      .catch(err => {
+        if (!cancelled) {
+          console.warn('Reportes: ERP operativo fetch failed', err);
+          setErpError('Reportes Historicos');
+        }
+      })
+      .finally(() => { if (!cancelled) setErpLoading(false); });
     return () => { cancelled = true; };
   }, []);
   const prodHoraSource = erpProduccion;
@@ -12011,18 +12643,17 @@ export const ReportesHistoricosView: React.FC = () => {
     );
   };
 
+  if (backendEnabled && erpLoading && erpProduccion.length === 0 && erpMovimientos.length === 0) {
+    return <ModuleLoadingState label="Reportes Historicos" />;
+  }
+
+  if (backendEnabled && erpError && erpProduccion.length === 0 && erpMovimientos.length === 0) {
+    return <ModuleDataErrorState label={erpError} />;
+  }
+
   return (
     <div className="space-y-6">
       
-      {/* Upper header */}
-      <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg">
-        <h2 className="text-lg font-black font-mono text-cyan-400 uppercase tracking-widest leading-none mb-1">
-          Reportes Históricos y Auditoría Global
-        </h2>
-        <p className="text-xs text-slate-500 font-sans">
-          Resguardo de bitácora de auditoría digital inalterable y listado de lotes archivados (Mecanismo Soft-delete).
-        </p>
-      </div>
 
       {/* Grid structure dividing audits on bottom, archived items on top */}
       <div className="space-y-6">
@@ -12043,7 +12674,7 @@ export const ReportesHistoricosView: React.FC = () => {
               {archivedBatches.map(b => (
                 <div key={b.id} className="p-3 bg-slate-950 border border-slate-850 rounded flex justify-between items-center text-xs">
                   <div>
-                    <span className="font-mono font-black text-slate-250 block">{b.id}</span>
+                    <span className="font-mono font-black text-slate-250 block">{batchLoteDisplay(b)}</span>
                     <p className="text-[10px] text-slate-550 font-sans">
                       Modelo: {b.modelName} ({b.color}) | Cantidad: {b.quantityShoes} Prs
                     </p>
@@ -12054,7 +12685,7 @@ export const ReportesHistoricosView: React.FC = () => {
                   <button
                     onClick={() => {
                       restoreBatch(b.id);
-                      alert(`Lote ${b.id} restaurado con éxito.`);
+                      alert(`Lote ${batchLoteDisplay(b)} restaurado con éxito.`);
                     }}
                     className="px-3 py-1 bg-emerald-950 text-emerald-400 hover:bg-emerald-900 border border-emerald-800/40 rounded font-mono text-[10px] uppercase font-bold cursor-pointer"
                   >
@@ -12090,8 +12721,10 @@ export const ReportesHistoricosView: React.FC = () => {
             </p>
           </div>
 
-          <div className="overflow-x-auto border border-slate-950 rounded max-h-80 overflow-y-auto">
-            <table className="w-full text-left text-xs text-slate-405 border-collapse">
+          <div className="min-w-0 border border-slate-950 rounded">
+            <PaginatedTable<(typeof prodHoraSource)[number]> data={prodHoraSource}>
+            {pageRows => (
+          <table className="w-full text-left text-xs text-slate-405 border-collapse">
               <thead className="bg-slate-950 text-[10px] font-mono font-bold text-slate-500 uppercase tracking-wider sticky top-0">
                 <tr>
                   <th className="p-3">Hora/Turno</th>
@@ -12104,7 +12737,7 @@ export const ReportesHistoricosView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-950">
-                {prodHoraSource.map((p, idx) => {
+                {pageRows.map((p, idx) => {
                   const isLowEff = p.eficiencia < 90;
                   return (
                     <tr key={idx} className="hover:bg-slate-850/45 transition-colors text-[11px]">
@@ -12129,6 +12762,8 @@ export const ReportesHistoricosView: React.FC = () => {
                 })}
               </tbody>
             </table>
+            )}
+          </PaginatedTable>
           </div>
         </div>
 
@@ -12144,8 +12779,10 @@ export const ReportesHistoricosView: React.FC = () => {
             </p>
           </div>
 
-          <div className="overflow-x-auto border border-slate-950 rounded max-h-80 overflow-y-auto">
-            <table className="w-full text-left text-xs text-slate-405 border-collapse">
+          <div className="min-w-0 border border-slate-950 rounded">
+            <PaginatedTable<(typeof movimientosSource)[number]> data={movimientosSource}>
+            {pageRows => (
+          <table className="w-full text-left text-xs text-slate-405 border-collapse">
               <thead className="bg-slate-950 text-[10px] font-mono font-bold text-slate-500 uppercase tracking-wider sticky top-0">
                 <tr>
                   <th className="p-3">Folio Movimiento</th>
@@ -12154,18 +12791,18 @@ export const ReportesHistoricosView: React.FC = () => {
                   <th className="p-3">Fecha Entrada</th>
                   <th className="p-3">Fecha Salida</th>
                   <th className="p-3 text-right">Pares</th>
-                  <th className="p-3">Operario Escaneo</th>
+                  <th className="p-3">Origen de Escaneo</th>
                   <th className="p-3 text-right">Duración Mins</th>
                   <th className="p-3 text-right">Estado</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-950">
-                {movimientosSource.slice(0, 35).map((m, idx) => {
+                {pageRows.map((m, idx) => {
                   const isBottleneck = m.duracionMinutos > 3000;
                   return (
                     <tr key={idx} className="hover:bg-slate-850/45 transition-colors text-[11px]">
                       <td className="p-2.5 font-mono text-cyan-400 font-black">{m.idMovimiento}</td>
-                      <td className="p-2.5 font-mono text-slate-300 font-bold">{m.idLote}</td>
+                      <td className="p-2.5 font-mono text-slate-300 font-bold">{loteDisplay(m.idLote)}</td>
                       <td className="p-2.5 text-slate-400">{m.etapa}</td>
                       <td className="p-2.5 font-mono text-[10px] text-slate-500">{new Date(m.fechaEntrada).toLocaleDateString()}</td>
                       <td className="p-2.5 font-mono text-[10px] text-slate-500">
@@ -12186,6 +12823,8 @@ export const ReportesHistoricosView: React.FC = () => {
                 })}
               </tbody>
             </table>
+            )}
+          </PaginatedTable>
           </div>
         </div>
 
@@ -12199,15 +12838,24 @@ export const ReportesHistoricosView: React.FC = () => {
 export const CatalogosView: React.FC = () => {
   const { orders, currentTenant } = useDashboard();
   const [catalogs, setCatalogs] = useState<ErpOperationalResponse['catalogs'] | null>(null);
+  const [catalogsLoading, setCatalogsLoading] = useState(backendEnabled);
+  const [catalogsError, setCatalogsError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!backendEnabled) return;
     let cancelled = false;
-    const end = new Date();
-    const start = new Date(end.getTime() - 365 * 24 * 3600 * 1000);
-    dashboardApi.erpOperativo(start.toISOString().slice(0, 10), end.toISOString().slice(0, 10))
+    const today = todayPlantDate();
+    setCatalogsLoading(true);
+    setCatalogsError(null);
+    dashboardApi.erpOperativo(today, today)
       .then(data => { if (!cancelled) setCatalogs(data.catalogs); })
-      .catch(err => console.warn('Catalogos: ERP operativo fetch failed', err));
+      .catch(err => {
+        if (!cancelled) {
+          console.warn('Catalogos: ERP operativo fetch failed', err);
+          setCatalogsError('Catalogos');
+        }
+      })
+      .finally(() => { if (!cancelled) setCatalogsLoading(false); });
     return () => { cancelled = true; };
   }, []);
 
@@ -12234,23 +12882,31 @@ export const CatalogosView: React.FC = () => {
       id: String(c.id || c.codigo || c.name || c.nombre),
       name: String(c.name || c.nombre || c.codigo || 'S/Cliente'),
       rfc: String(c.rfc || '—'),
-      contactEmail: '—',
-      contactPhone: '—',
+      contactEmail: String(c.internet || '—'),
+      contactPhone: String(c.telefono || '—'),
+      address: [c.direccion, c.ciudad, c.estado].filter(Boolean).join(', ') || '—',
+      creditDays: c.dias_credito == null ? '—' : String(c.dias_credito),
       priority: String(c.clasif || 'MEDIA')
     }))
     : clientsFromOrders;
   const clientColumns = [
     { header: 'RFC Fiscal', accessorKey: 'rfc', cell: (c: any) => <span className="font-mono">{c.rfc}</span> },
     { header: 'Razón Social', accessorKey: 'name', cell: (c: any) => <strong className="text-slate-250">{c.name}</strong> },
-    { header: 'Email Contacto', accessorKey: 'contactEmail' },
+    { header: 'Internet/Contacto', accessorKey: 'contactEmail' },
     { header: 'Teléfono', accessorKey: 'contactPhone', cell: (c: any) => <span className="font-mono">{c.contactPhone}</span> },
+    { header: 'Dirección', accessorKey: 'address' },
+    { header: 'Días Crédito', accessorKey: 'creditDays' },
     { header: 'Prioridad Comercial', accessorKey: 'priority', cell: (c: any) => <StatusBadge status={c.priority} type="priority" /> }
   ];
   const modelCatalog = (catalogs?.models ?? []).map(m => ({
     id: String(m.id || m.codigo || m.name || m.nombre),
     codigo: String(m.codigo || m.id || ''),
     name: String(m.name || m.nombre || 'S/Modelo'),
-    linea: String(m.linea || '—'),
+    linea: String(m.line_name || m.linea || '—'),
+    categoria: String(m.categoria || '—'),
+    tipoProducto: String(m.tipo_producto || '—'),
+    costo: m.costo == null ? '—' : Number(m.costo).toLocaleString('es-MX', { style: 'currency', currency: 'MXN' }),
+    diasProceso: m.dias_proceso == null ? '—' : String(m.dias_proceso),
     vigente: m.vigente === false ? 'NO' : 'SI'
   }));
   const deptCatalog = (catalogs?.departments ?? []).map(d => ({
@@ -12264,6 +12920,10 @@ export const CatalogosView: React.FC = () => {
     { header: 'Código', accessorKey: 'codigo', cell: (m: any) => <span className="font-mono">{m.codigo}</span> },
     { header: 'Modelo', accessorKey: 'name', cell: (m: any) => <strong className="text-slate-250">{m.name}</strong> },
     { header: 'Línea', accessorKey: 'linea' },
+    { header: 'Categoría', accessorKey: 'categoria' },
+    { header: 'Tipo', accessorKey: 'tipoProducto' },
+    { header: 'Costo ERP', accessorKey: 'costo' },
+    { header: 'Días Proceso', accessorKey: 'diasProceso' },
     { header: 'Vigente', accessorKey: 'vigente' }
   ];
   const deptColumns = [
@@ -12273,16 +12933,16 @@ export const CatalogosView: React.FC = () => {
     { header: 'Orden', accessorKey: 'orden' }
   ];
 
+  if (backendEnabled && catalogsLoading && !catalogs) {
+    return <ModuleLoadingState label="Catalogos" />;
+  }
+
+  if (backendEnabled && catalogsError && !catalogs) {
+    return <ModuleDataErrorState label={catalogsError} />;
+  }
+
   return (
     <div className="space-y-6">
-      <div className="bg-slate-900 border border-slate-800 p-4 rounded-lg">
-        <h2 className="text-lg font-black font-mono text-cyan-400 uppercase tracking-widest leading-none mb-1">
-          Catálogo General de Clientes
-        </h2>
-        <p className="text-xs text-slate-500 font-sans">
-          Bases fiscales registradas ante hacienda mexicana y prioridades logísticas locales.
-        </p>
-      </div>
 
       <DataTable
         data={clientsFromFdb}
@@ -12314,19 +12974,17 @@ export const ConfiguracionView: React.FC = () => {
     users,
     turns,
     productionGoals,
-    addUser,
-    updateUser,
-    toggleUserActive,
-    activateUser,
     addTurn,
     updateTurn,
     addProductionGoal,
     updateProductionGoal,
-    getEffectivePermissions,
-    can
+    can,
+    dailyProdTarget,
+    setDailyProdTarget,
+    semaphoreConfig,
+    setSemaphoreConfig
   } = useDashboard();
 
-  const roles: Role[] = ['DIRECTOR_GENERAL', 'LIDER_ADMINISTRACION', 'LIDER_INYECCION', 'SUPERVISOR_CALIDAD'];
   const areaOptions: { id: ProductionAreaId; label: string }[] = [
     { id: 'almacen', label: 'Almacén' },
     { id: 'inyeccion', label: 'Inyección' },
@@ -12337,14 +12995,7 @@ export const ConfiguracionView: React.FC = () => {
     { id: 'salidas_tercera', label: 'Salidas de tercera' }
   ];
   const activeUsers = users.filter(user => user.active);
-  const [activeTab, setActiveTab] = useState<'usuarios' | 'permisos' | 'metas' | 'turnos'>('usuarios');
-
-  const [editingUserId, setEditingUserId] = useState<string | null>(null);
-  const [selectedPermissionUserId, setSelectedPermissionUserId] = useState<string>('');
-  const [userUsername, setUserUsername] = useState('');
-  const [userPassword, setUserPassword] = useState('');
-  const [userRoles, setUserRoles] = useState<Role[]>(['LIDER_INYECCION']);
-  const selectedPermissionUser = users.find(user => user.id === selectedPermissionUserId) || users[0];
+  const [activeTab, setActiveTab] = useState<'usuarios' | 'permisos' | 'metas' | 'turnos' | 'general'>('usuarios');
 
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [turnCode, setTurnCode] = useState('MAÑANA');
@@ -12353,6 +13004,7 @@ export const ConfiguracionView: React.FC = () => {
   const [turnEnd, setTurnEnd] = useState('14:59');
   const [turnActive, setTurnActive] = useState(true);
   const [turnResponsable, setTurnResponsable] = useState('');
+  const [turnAreaId, setTurnAreaId] = useState<ProductionAreaId | ''>('');
 
   const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
   const [goalArea, setGoalArea] = useState<ProductionAreaId>('inyeccion');
@@ -12366,55 +13018,11 @@ export const ConfiguracionView: React.FC = () => {
     if (!goalTurnId && turns[0]) setGoalTurnId(turns[0].id);
     if (!goalResponsable && activeUsers[0]) setGoalResponsable(activeUsers[0].id);
     if (!turnResponsable && activeUsers[0]) setTurnResponsable(activeUsers[0].id);
-    if (!selectedPermissionUserId && users[0]) setSelectedPermissionUserId(users[0].id);
-  }, [activeUsers, goalResponsable, goalTurnId, selectedPermissionUserId, turnResponsable, turns, users]);
+  }, [activeUsers, goalResponsable, goalTurnId, turnResponsable, turns, users]);
 
-  const roleLabel = (role: Role) => role.replace(/_/g, ' ');
   const areaLabel = (area: ProductionAreaId) => areaOptions.find(option => option.id === area)?.label || area;
   const userName = (userId?: string) => users.find(user => user.id === userId)?.username || 'Sin asignar';
   const turnLabel = (turnId: string) => turns.find(turn => turn.id === turnId)?.name || 'Sin turno';
-
-  const resetUserForm = () => {
-    setEditingUserId(null);
-    setUserUsername('');
-    setUserPassword('');
-    setUserRoles(['LIDER_INYECCION']);
-  };
-
-  const handleEditUser = (user: AppUser) => {
-    setEditingUserId(user.id);
-    setUserUsername(user.username);
-    setUserPassword(user.password);
-    setUserRoles(user.roles);
-    setActiveTab('usuarios');
-  };
-
-  const handleSaveUser = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!userUsername.trim() || !userPassword.trim()) return;
-    const payload = { username: userUsername.trim(), password: userPassword.trim(), roles: userRoles.length ? userRoles : ['LIDER_INYECCION'] };
-    if (editingUserId) updateUser(editingUserId, payload);
-    else addUser(payload);
-    resetUserForm();
-  };
-
-  const toggleUserRole = (role: Role) => {
-    setUserRoles(prev => prev.includes(role) ? prev.filter(item => item !== role) : [...prev, role]);
-  };
-
-  const togglePermission = (user: AppUser, permission: PermissionKey) => {
-    const effective = getEffectivePermissions(user).has(permission);
-    updateUser(user.id, {
-      permissionOverrides: {
-        ...user.permissionOverrides,
-        [permission]: !effective
-      }
-    });
-  };
-
-  const resetUserPermissions = (user: AppUser) => {
-    updateUser(user.id, { permissionOverrides: {} });
-  };
 
   const handleEditTurn = (turn: typeof turns[number]) => {
     setEditingTurnId(turn.id);
@@ -12424,6 +13032,7 @@ export const ConfiguracionView: React.FC = () => {
     setTurnEnd(turn.endTime);
     setTurnActive(turn.active);
     setTurnResponsable(turn.responsableUserId || activeUsers[0]?.id || '');
+    setTurnAreaId((turn.areaId as ProductionAreaId | undefined) || '');
     setActiveTab('turnos');
   };
 
@@ -12435,11 +13044,12 @@ export const ConfiguracionView: React.FC = () => {
     setTurnEnd('14:59');
     setTurnActive(true);
     setTurnResponsable(activeUsers[0]?.id || '');
+    setTurnAreaId('');
   };
 
   const handleSaveTurn = (e: React.FormEvent) => {
     e.preventDefault();
-    const payload = { code: turnCode.trim(), name: turnName.trim(), startTime: turnStart, endTime: turnEnd, active: turnActive, responsableUserId: turnResponsable };
+    const payload = { code: turnCode.trim(), name: turnName.trim(), startTime: turnStart, endTime: turnEnd, active: turnActive, responsableUserId: turnResponsable, areaId: turnAreaId || undefined };
     if (editingTurnId) updateTurn(editingTurnId, payload);
     else addTurn(payload);
     resetTurnForm();
@@ -12490,59 +13100,22 @@ export const ConfiguracionView: React.FC = () => {
   return (
     <div className="space-y-6">
       
-      {/* Title */}
-      <div className="bg-slate-900 border border-slate-805 p-4 rounded-lg">
-        <h2 className="text-lg font-black font-mono text-cyan-400 uppercase tracking-widest leading-none mb-1">
-          Configuración Global Plasyect Intelligence
-        </h2>
-        <p className="text-xs text-slate-550">
-          Usuarios, permisos RBAC, metas por turno y responsables de producción.
-        </p>
-      </div>
 
       <div className="flex flex-wrap gap-2">
         <button onClick={() => setActiveTab('usuarios')} className={tabClass('usuarios')}>Usuarios</button>
         <button onClick={() => setActiveTab('permisos')} className={tabClass('permisos')}>Permisos</button>
         <button onClick={() => setActiveTab('metas')} className={tabClass('metas')}>Metas</button>
         <button onClick={() => setActiveTab('turnos')} className={tabClass('turnos')}>Turnos</button>
+        <button onClick={() => setActiveTab('general')} className={tabClass('general')}>General</button>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         
-        {/* Security / RBAC Cards */}
-        <div className="bg-slate-900 border border-slate-800 rounded-lg p-5 space-y-4">
-          <h4 className="text-xs font-black tracking-widest font-mono text-amber-500 uppercase border-b border-slate-850 pb-2 flex items-center gap-1.5">
-            <FolderLock className="w-4 h-4 text-amber-500" />
-            Configuración Niveles de Acceso (RBAC)
-          </h4>
-          <div className="space-y-1 text-xs text-slate-400 leading-normal">
-            <div className="flex justify-between py-1 border-b border-slate-950">
-              <span>Usuario Activo:</span>
-              <strong className="text-slate-200">{currentUser.username}</strong>
-            </div>
-            <div className="flex justify-between py-1 border-b border-slate-950">
-              <span>Rol asignado:</span>
-              <strong className="text-cyan-400 font-mono uppercase">{currentUser.role.replace('_', ' ')}</strong>
-            </div>
-            <div className="flex justify-between py-1">
-              <span>2FA OTP Activado:</span>
-              <span className="text-emerald-400 font-bold">ACTIVO</span>
-            </div>
-          </div>
-
-          <div className="bg-slate-950 p-4 rounded border border-slate-850 space-y-2">
-            <p className="text-[10px] font-bold font-mono tracking-wider text-slate-500 uppercase">
-              REGLAS AUTORIZACIONES PERMITIDAS:
-            </p>
-            <div className="grid grid-cols-2 gap-2 text-[10px] font-mono leading-tight">
-              <span className="text-slate-450">✓ VIEW (Visualizar mermas)</span>
-              <span className="text-slate-450">✓ CREATE (Apertura lotes)</span>
-              <span className={currentUser.role.includes('DIRECTOR') ? 'text-green-400 font-bold' : 'text-slate-600'}>
-                {currentUser.role.includes('DIRECTOR') ? '✓ AUTHORIZE (Descuentos)' : '✗ AUTHORIZE (Líderes)'}
-              </span>
-              <span className="text-green-400 font-bold">✓ ARCHIVE (Soft delete)</span>
-            </div>
-          </div>
+        <div className="bg-white border border-slate-800 rounded-lg p-5 space-y-3 text-slate-300">
+          <h2 className="text-sm font-bold">Sesión actual</h2>
+          <p className="text-sm">{currentUser.username}</p>
+          <p className="text-xs text-blue-700">{currentUser.roles?.map(role => role.replaceAll('_', ' ')).join(', ')}</p>
+          <p className="text-xs text-slate-500">Acceso mediante contraseña. Los permisos se verifican en el servidor.</p>
         </div>
 
         {/* Operación */}
@@ -12573,91 +13146,7 @@ export const ConfiguracionView: React.FC = () => {
 
       </div>
 
-      {activeTab === 'usuarios' && (
-        <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-          <form onSubmit={handleSaveUser} className="bg-slate-900 border border-slate-800 rounded-lg p-4 space-y-3">
-            <h3 className="text-xs font-mono font-black text-cyan-400 uppercase">{editingUserId ? 'Editar usuario' : 'Crear usuario'}</h3>
-            <input value={userUsername} onChange={(e) => setUserUsername(e.target.value)} disabled={!can('configuracion.manage_users')} placeholder="username" className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100" required />
-            <input value={userPassword} onChange={(e) => setUserPassword(e.target.value)} disabled={!can('configuracion.manage_users')} placeholder="password" className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100" required />
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {roles.map(role => (
-                <label key={role} className="flex items-center gap-2 bg-slate-950 border border-slate-850 rounded p-2 text-[10px] font-mono text-slate-300">
-                  <input type="checkbox" disabled={!can('configuracion.manage_users')} checked={userRoles.includes(role)} onChange={() => toggleUserRole(role)} />
-                  {roleLabel(role)}
-                </label>
-              ))}
-            </div>
-            <div className="flex gap-2">
-              <button disabled={!can('configuracion.manage_users')} className="px-3 py-2 bg-cyan-500 disabled:bg-slate-800 text-slate-950 disabled:text-slate-500 rounded text-[10px] font-mono font-black uppercase">
-                {editingUserId ? 'Guardar' : 'Crear'}
-              </button>
-              {editingUserId && <button type="button" onClick={resetUserForm} className="px-3 py-2 bg-slate-800 text-slate-300 rounded text-[10px] font-mono font-bold uppercase">Nuevo</button>}
-            </div>
-          </form>
-
-          <div className="xl:col-span-2 bg-slate-900 border border-slate-800 rounded-lg overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead className="bg-slate-950 text-slate-500 font-mono uppercase text-[10px]">
-                <tr>
-                  <th className="p-3 text-left">Usuario</th>
-                  <th className="p-3 text-left">Roles</th>
-                  <th className="p-3 text-left">Password</th>
-                  <th className="p-3 text-left">Estado</th>
-                  <th className="p-3 text-right">Acciones</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-850">
-                {users.map(user => (
-                  <tr key={user.id}>
-                    <td className="p-3 font-bold text-slate-100">{user.username}</td>
-                    <td className="p-3 text-slate-400 font-mono">{user.roles.map(roleLabel).join(', ')}</td>
-                    <td className="p-3 text-slate-500 font-mono">{'•'.repeat(Math.min(user.password.length, 10))}</td>
-                    <td className="p-3"><span className={user.active ? 'text-emerald-400' : 'text-rose-400'}>{user.active ? 'ACTIVO' : 'INACTIVO'}</span></td>
-                    <td className="p-3 text-right space-x-2 whitespace-nowrap">
-                      <button onClick={() => activateUser(user.id)} disabled={!user.active} className="text-[10px] text-cyan-400 disabled:text-slate-600 font-mono font-bold">Activar usuario</button>
-                      <button onClick={() => handleEditUser(user)} className="text-[10px] text-amber-400 font-mono font-bold">Editar</button>
-                      <button onClick={() => toggleUserActive(user.id)} disabled={!can('configuracion.manage_users')} className="text-[10px] text-slate-400 disabled:text-slate-700 font-mono font-bold">{user.active ? 'Desactivar' : 'Activar'}</button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {activeTab === 'permisos' && selectedPermissionUser && (
-        <div className="grid grid-cols-1 xl:grid-cols-4 gap-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-lg p-4 space-y-3">
-            <h3 className="text-xs font-mono font-black text-cyan-400 uppercase">Usuario permisos</h3>
-            <select value={selectedPermissionUser.id} onChange={(e) => setSelectedPermissionUserId(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100">
-              {users.map(user => <option key={user.id} value={user.id}>{user.username}</option>)}
-            </select>
-            <div className="text-[10px] text-slate-500 font-mono">
-              Base por rol: {selectedPermissionUser.roles.map(roleLabel).join(', ')}
-            </div>
-            <button onClick={() => resetUserPermissions(selectedPermissionUser)} disabled={!can('configuracion.manage_permissions')} className="px-3 py-2 bg-slate-800 disabled:bg-slate-900 text-slate-300 disabled:text-slate-600 rounded text-[10px] font-mono font-bold uppercase">
-              Limpiar overrides
-            </button>
-          </div>
-
-          <div className="xl:col-span-3 bg-slate-900 border border-slate-800 rounded-lg p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
-            {ALL_PERMISSION_KEYS.map(permission => {
-              const effective = getEffectivePermissions(selectedPermissionUser).has(permission);
-              const hasOverride = selectedPermissionUser.permissionOverrides[permission] !== undefined;
-              return (
-                <label key={permission} className={`flex items-start gap-2 border rounded p-2 text-[10px] font-mono ${effective ? 'bg-emerald-950/20 border-emerald-900/40 text-emerald-300' : 'bg-slate-950 border-slate-850 text-slate-500'}`}>
-                  <input type="checkbox" disabled={!can('configuracion.manage_permissions')} checked={effective} onChange={() => togglePermission(selectedPermissionUser, permission)} />
-                  <span>
-                    <span className="block font-bold">{PERMISSION_LABELS[permission]}</span>
-                    {hasOverride && <span className="text-amber-400">override</span>}
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        </div>
-      )}
+      {(activeTab === 'usuarios' || activeTab === 'permisos') && <AccessManagement tab={activeTab} />}
 
       {activeTab === 'turnos' && (
         <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
@@ -12669,6 +13158,10 @@ export const ConfiguracionView: React.FC = () => {
               <input type="time" value={turnStart} onChange={(e) => setTurnStart(e.target.value)} disabled={!can('configuracion.manage_turns')} className="bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100" />
               <input type="time" value={turnEnd} onChange={(e) => setTurnEnd(e.target.value)} disabled={!can('configuracion.manage_turns')} className="bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100" />
             </div>
+            <select value={turnAreaId} onChange={(e) => setTurnAreaId(e.target.value as ProductionAreaId | '')} disabled={!can('configuracion.manage_turns')} className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100">
+              <option value="">Todas las áreas (global)</option>
+              {areaOptions.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
+            </select>
             <select value={turnResponsable} onChange={(e) => setTurnResponsable(e.target.value)} disabled={!can('configuracion.manage_turns')} className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100">
               {activeUsers.map(user => <option key={user.id} value={user.id}>{user.username}</option>)}
             </select>
@@ -12677,14 +13170,17 @@ export const ConfiguracionView: React.FC = () => {
           </form>
 
           <div className="xl:col-span-2 bg-slate-900 border border-slate-800 rounded-lg overflow-x-auto">
-            <table className="w-full text-xs">
+            <PaginatedTable<(typeof turns)[number]> data={turns}>
+            {pageRows => (
+          <table className="w-full text-xs">
               <thead className="bg-slate-950 text-slate-500 font-mono uppercase text-[10px]">
-                <tr><th className="p-3 text-left">Turno</th><th className="p-3 text-left">Horario</th><th className="p-3 text-left">Responsable</th><th className="p-3 text-left">Estado</th><th className="p-3 text-right">Acción</th></tr>
+                <tr><th className="p-3 text-left">Turno</th><th className="p-3 text-left">Área</th><th className="p-3 text-left">Horario</th><th className="p-3 text-left">Responsable</th><th className="p-3 text-left">Estado</th><th className="p-3 text-right">Acción</th></tr>
               </thead>
               <tbody className="divide-y divide-slate-850">
-                {turns.map(turn => (
+                {pageRows.map(turn => (
                   <tr key={turn.id}>
                     <td className="p-3 text-slate-100 font-bold">{turn.name} <span className="text-slate-500 font-mono">({turn.code})</span></td>
+                    <td className="p-3 text-slate-400 font-mono text-[10px]">{turn.areaId ? areaLabel(turn.areaId as ProductionAreaId) : <span className="text-slate-600">Global</span>}</td>
                     <td className="p-3 text-slate-400 font-mono">{turn.startTime} - {turn.endTime}</td>
                     <td className="p-3 text-slate-400">{userName(turn.responsableUserId)}</td>
                     <td className="p-3">{turn.active ? <span className="text-emerald-400">ACTIVO</span> : <span className="text-rose-400">INACTIVO</span>}</td>
@@ -12693,6 +13189,8 @@ export const ConfiguracionView: React.FC = () => {
                 ))}
               </tbody>
             </table>
+            )}
+          </PaginatedTable>
           </div>
         </div>
       )}
@@ -12719,12 +13217,14 @@ export const ConfiguracionView: React.FC = () => {
           </form>
 
           <div className="xl:col-span-2 bg-slate-900 border border-slate-800 rounded-lg overflow-x-auto">
-            <table className="w-full text-xs">
+            <PaginatedTable<(typeof productionGoals)[number]> data={productionGoals}>
+            {pageRows => (
+          <table className="w-full text-xs">
               <thead className="bg-slate-950 text-slate-500 font-mono uppercase text-[10px]">
                 <tr><th className="p-3 text-left">Área</th><th className="p-3 text-left">Turno</th><th className="p-3 text-right">Meta hora</th><th className="p-3 text-right">Meta turno</th><th className="p-3 text-left">Responsable</th><th className="p-3 text-right">Acción</th></tr>
               </thead>
               <tbody className="divide-y divide-slate-850">
-                {productionGoals.map(goal => (
+                {pageRows.map(goal => (
                   <tr key={goal.id}>
                     <td className="p-3 text-slate-100 font-bold">{areaLabel(goal.area)} {!goal.active && <span className="text-rose-400 text-[9px]">(OFF)</span>}</td>
                     <td className="p-3 text-slate-400">{turnLabel(goal.turnId)}</td>
@@ -12739,7 +13239,82 @@ export const ConfiguracionView: React.FC = () => {
                 )}
               </tbody>
             </table>
+            )}
+          </PaginatedTable>
           </div>
+        </div>
+      )}
+
+      {activeTab === 'general' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+
+          {/* Meta diaria */}
+          <div className="bg-slate-900 border border-slate-800 rounded-lg p-5 space-y-4">
+            <h4 className="text-xs font-black tracking-widest font-mono text-cyan-400 uppercase border-b border-slate-850 pb-2">
+              Meta Diaria de Producción
+            </h4>
+            <div className="space-y-2">
+              <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-500 block">
+                Pares por día (meta global)
+              </label>
+              <input
+                type="number"
+                min={1}
+                value={dailyProdTarget}
+                onChange={(e) => setDailyProdTarget(Math.max(1, Number(e.target.value)))}
+                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100 font-mono"
+              />
+              <p className="text-[10px] text-slate-500">
+                Meta/hora calculada automáticamente según horas de turno activo. Actualmente: <strong className="text-cyan-400">{dailyProdTarget.toLocaleString()} pares/día</strong>.
+              </p>
+            </div>
+          </div>
+
+          {/* Semáforo configurable */}
+          <div className="bg-slate-900 border border-slate-800 rounded-lg p-5 space-y-4">
+            <h4 className="text-xs font-black tracking-widest font-mono text-cyan-400 uppercase border-b border-slate-850 pb-2">
+              Semáforo de Riesgo — Días a Entrega
+            </h4>
+            <div className="space-y-3">
+              <div className="flex items-center gap-3">
+                <span className="w-3 h-3 rounded-full bg-emerald-500 flex-shrink-0"></span>
+                <label className="text-[10px] uppercase font-mono tracking-wider text-slate-400 w-28 flex-shrink-0">Verde (días ≥)</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={semaphoreConfig.greenDays}
+                  onChange={(e) => setSemaphoreConfig({ ...semaphoreConfig, greenDays: Math.max(1, Number(e.target.value)) })}
+                  className="w-24 bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100 font-mono"
+                />
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="w-3 h-3 rounded-full bg-amber-500 flex-shrink-0"></span>
+                <label className="text-[10px] uppercase font-mono tracking-wider text-slate-400 w-28 flex-shrink-0">Amarillo (días ≥)</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={semaphoreConfig.yellowDays}
+                  onChange={(e) => setSemaphoreConfig({ ...semaphoreConfig, yellowDays: Math.max(1, Number(e.target.value)) })}
+                  className="w-24 bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100 font-mono"
+                />
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="w-3 h-3 rounded-full bg-rose-500 flex-shrink-0"></span>
+                <label className="text-[10px] uppercase font-mono tracking-wider text-slate-400 w-28 flex-shrink-0">Rojo (días ≤)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={semaphoreConfig.redDays}
+                  onChange={(e) => setSemaphoreConfig({ ...semaphoreConfig, redDays: Math.max(0, Number(e.target.value)) })}
+                  className="w-24 bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-100 font-mono"
+                />
+              </div>
+              <p className="text-[10px] text-slate-500 pt-1">
+                Los cambios se guardan automáticamente y aplican en el Dashboard Ejecutivo.
+              </p>
+            </div>
+          </div>
+
         </div>
       )}
 

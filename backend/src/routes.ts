@@ -1,26 +1,36 @@
 import { Router } from 'express';
-import { issueToken, requireAuth } from './auth.js';
+import { executiveGoalRoutes } from './executiveGoals.js';
+import { areaProjectionRoutes } from './areaProjection.js';
+import { createAiChatService, type AiChatService } from './ai.js';
+import { requireAuth, requirePermission } from './auth.js';
 import { createErpService, getTarjetaViajeraStub, type ErpService } from './erp.js';
 import type { DashboardRepository } from './repository.js';
-import { defaultUser } from './seed.js';
-import { dateRangeQuerySchema, discountBodySchema, entitySchema, erpListQuerySchema, idParamSchema, movimientosQuerySchema, patchSchema, stageBodySchema, statusBodySchema } from './validation.js';
+import { AccessService } from './access-service.js';
+import { createAccessRoutes, accessErrorHandler } from './access-routes.js';
+import { protectDashboardData, scopeBootstrap, scopeOperational } from './data-access.js';
+import { aiChatBodySchema, dateRangeQuerySchema, discountBodySchema, entitySchema, erpListQuerySchema, idParamSchema, movimientosQuerySchema, patchSchema, stageBodySchema, statusBodySchema } from './validation.js';
 
-export function createRoutes(repository: DashboardRepository, erp: ErpService = createErpService()): Router {
+export function createRoutes(
+  repository: DashboardRepository,
+  erp: ErpService = createErpService(),
+  aiChat: AiChatService = createAiChatService(erp),
+  access: AccessService = new AccessService()
+): Router {
   const router = Router();
 
   router.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'plasyect-api', time: new Date().toISOString() });
   });
 
-  router.post('/api/auth/auto', (_req, res) => {
-    res.json({ token: issueToken(defaultUser), user: defaultUser });
-  });
+  router.use('/api', createAccessRoutes(access));
+  router.use('/api', requireAuth(access));
+  router.use('/api/production', areaProjectionRoutes(erp));
+  router.use('/api/executive/goals', executiveGoalRoutes());
+  router.use('/api', protectDashboardData);
 
-  router.use('/api', requireAuth);
-
-  router.get('/api/bootstrap', async (_req, res, next) => {
+  router.get('/api/bootstrap', async (req, res, next) => {
     try {
-      res.json(await repository.bootstrap());
+      res.json(scopeBootstrap(await repository.bootstrap(), req.access!.permissions));
     } catch (error) {
       next(error);
     }
@@ -29,7 +39,7 @@ export function createRoutes(repository: DashboardRepository, erp: ErpService = 
   router.get('/api/orders', list(repository, 'orders'));
   router.post('/api/orders', create(repository, 'orders'));
   router.patch('/api/orders/:id', patch(repository, 'orders'));
-  router.patch('/api/orders/:id/discount', async (req, res, next) => {
+  router.patch('/api/orders/:id/discount', requirePermission('orders.authorize_discount'), async (req, res, next) => {
     try {
       const { id } = idParamSchema.parse(req.params);
       const body = discountBodySchema.parse(req.body);
@@ -142,7 +152,7 @@ export function createRoutes(repository: DashboardRepository, erp: ErpService = 
     try {
       const { fechaInicio, fechaFin } = dateRangeQuerySchema.parse(req.query);
       const data = await erp.getEjecutivoDashboard(fechaInicio, fechaFin);
-      res.json(data);
+      res.json(scopeOperational(data, req.access!.permissions));
     } catch (error) {
       next(error);
     }
@@ -152,7 +162,7 @@ export function createRoutes(repository: DashboardRepository, erp: ErpService = 
     try {
       if (!erp.enabled) return res.status(503).json(getTarjetaViajeraStub('operativo'));
       const { fechaInicio, fechaFin } = dateRangeQuerySchema.parse(req.query);
-      res.json(await erp.getOperational(fechaInicio, fechaFin));
+      res.json(scopeOperational(await erp.getOperational(fechaInicio, fechaFin), req.access!.permissions));
     } catch (error) {
       next(error);
     }
@@ -162,6 +172,21 @@ export function createRoutes(repository: DashboardRepository, erp: ErpService = 
     try {
       const { fechaInicio, fechaFin, limit } = movimientosQuerySchema.parse(req.query);
       res.json(await erp.getMovimientos(fechaInicio, fechaFin, limit));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/api/ai/chat', async (req, res, next) => {
+    try {
+      const body = aiChatBodySchema.parse(req.body);
+      if (!aiChat.enabled) {
+        return res.status(503).json({
+          error: 'ai_disabled',
+          message: 'Asistente IA no disponible: falta GEMINI_API_KEY o la conexion a datos ERP en el backend.'
+        });
+      }
+      res.json(await aiChat.chat(body.message, body.history));
     } catch (error) {
       next(error);
     }
@@ -177,6 +202,7 @@ export function createRoutes(repository: DashboardRepository, erp: ErpService = 
     }
   });
 
+  router.use(accessErrorHandler);
   return router;
 }
 

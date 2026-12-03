@@ -1,7 +1,13 @@
 import type { AuditLog, Band, Batch, Client, Machine, Model, Order, QualityDefect, StageId, TenantId, Tenant, UserSession } from '../types';
-import { getStoredString, removeStoredItem, setStoredString } from '../utils/storage';
+import { request, backendEnabled } from './http';
+import type { ExecutiveDailyGoal, ExecutiveGoalsResponse } from '../utils/executiveProduction';
+export { backendEnabled } from './http';
 
 export interface HourlyProductionRow {
+  id?: string;
+  tarjetaViajera?: string;
+  pedido?: string;
+  lote?: string;
   area: string;
   fecha: string;
   hora: string;
@@ -62,18 +68,23 @@ export interface ModelPerformanceRow {
   cliente: string;
   fecha: string;
   lotes: number;
+  pedidos?: number;
+  paresPorTalla?: Record<string, number>;
   paresProducidos: number;
   paresDefectuosos: number;
   paresSegundas: number;
   paresReprocesos: number;
   leadTimeHours: number;
+  muestrasInyeccion?: number;
+  muestrasAduana?: number;
+  muestrasBanda?: number;
   tiempoInyeccionMins: number;
   tiempoEstabilizacionMins: number;
   tiempoBandaMins: number;
   entregasCumplidas: number;
   entregasTotal: number;
   entregaCumplida: boolean;
-  etapaActiva: 'Inyección' | 'Estabilización' | 'Aduana' | 'Banda' | 'Embarque' | 'Almacén';
+  etapaActiva: 'Inyección' | 'Estabilización' | 'Aduana' | 'Banda' | 'Embarque' | 'Facturación' | 'Almacén';
   estatus: 'Active' | 'Warning' | 'Critical';
 }
 
@@ -105,6 +116,7 @@ export interface OrderPipelineRow {
   fechaAlta: string | null;
   fechaCompromiso: string | null;
   totalPares: number;
+  producedPairs: number;
   shippedPairs: number;
   inProcessPairs: number;
   progress: number;
@@ -114,6 +126,12 @@ export interface OrderPipelineRow {
   pairsByStage: Record<StageId, number>;
   batchesCount: number;
   daysLeft: number | null;
+  origin: string | null;
+  discountPercentage: number | null;
+  creditDays: number | null;
+  notes: string | null;
+  plannedPairsBySize: Record<string, number>;
+  shippedPairsBySize: Record<string, number>;
 }
 
 export interface OrderRiskSummary {
@@ -127,12 +145,14 @@ export interface OrderRiskSummary {
 }
 
 export interface ErpOperationalResponse {
+  areaStock?: Array<{ area: string; pairs: number; batches: number }>;
   meta: {
     fechaInicio: string;
     fechaFin: string;
     hasPeriodData: boolean;
     dataMaxDate: string | null;
     lastSync: string | null;
+    qualityAvailable: boolean;
     source: 'big_zap_fdb';
   };
   active: {
@@ -148,21 +168,18 @@ export interface ErpOperationalResponse {
     clients: Array<Record<string, unknown>>;
     models: Array<Record<string, unknown>>;
     departments: Array<Record<string, unknown>>;
+    lines: Array<Record<string, unknown>>;
+    combinations: Array<Record<string, unknown>>;
   };
   dailyProduction: DailyProductionRow[];
   wipSummary: WipSummary;
   stagePipeline: StagePipelineRow[];
   orderRisk: OrderRiskSummary;
   orderPipeline: OrderPipelineRow[];
-  // Lotes activos + vencidos + embarcados hoy desde el universo completo del FDB
-  // (sin el cap del bootstrap). Fuente unica del Pipeline por Lote.
+  // Lotes activos del piso, desde el mismo snapshot de status_depto que stagePipeline.
+  // Fuente unica para que Pipeline por Lote cuadre con los agregados del Ejecutivo.
   lotePipeline: Batch[];
 }
-
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
-const TOKEN_KEY = 'plasyect_api_token';
-let tokenPromise: Promise<string> | null = null;
-let refreshedThisSession = false;
 
 export interface BootstrapResponse {
   tenants: Tenant[];
@@ -176,44 +193,6 @@ export interface BootstrapResponse {
   defects: QualityDefect[];
   audits: AuditLog[];
   ocrDocuments?: unknown[];
-}
-
-export const backendEnabled = Boolean(API_BASE_URL);
-
-async function request<T>(path: string, options: RequestInit = {}, retry = true): Promise<T> {
-  if (!backendEnabled) throw new Error('Backend disabled');
-  const token = await getToken();
-  const headers = new Headers(options.headers);
-  headers.set('Content-Type', 'application/json');
-  headers.set('Authorization', `Bearer ${token}`);
-
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
-  if (response.status === 401 && retry) {
-    removeStoredItem(TOKEN_KEY);
-    refreshedThisSession = false;
-    return request<T>(path, options, false);
-  }
-  if (!response.ok) throw new Error(`API ${response.status}: ${path}`);
-  return response.json();
-}
-
-async function getToken(): Promise<string> {
-  if (tokenPromise) return tokenPromise;
-  const saved = getStoredString(TOKEN_KEY);
-  if (saved && refreshedThisSession) return saved;
-  tokenPromise = refreshToken().finally(() => {
-    tokenPromise = null;
-  });
-  return tokenPromise;
-}
-
-async function refreshToken(): Promise<string> {
-  const response = await fetch(`${API_BASE_URL}/api/auth/auto`, { method: 'POST' });
-  if (!response.ok) throw new Error(`Auto auth failed: ${response.status}`);
-  const data = await response.json();
-  setStoredString(TOKEN_KEY, data.token);
-  refreshedThisSession = true;
-  return data.token;
 }
 
 function post<T>(path: string, payload: unknown): Promise<T> {
@@ -242,7 +221,13 @@ function getCachedErpOperativo(fechaInicio: string, fechaFin: string): Promise<E
   return promise;
 }
 
+export function clearDashboardCache() { erpOperativoCache.clear(); }
+
 export const dashboardApi = {
+  projectionAreas: () => request<string[]>('/api/production/areas'),
+  areaProjection: (area: string) => request<Pick<ErpOperationalResponse, 'meta' | 'productionHourly' | 'areaStock'>>(`/api/production/projection/${encodeURIComponent(area)}`),
+  executiveGoals: (fechaInicio: string, fechaFin: string) => request<ExecutiveGoalsResponse>(`/api/executive/goals?${new URLSearchParams({ fechaInicio, fechaFin })}`),
+  saveExecutiveGoal: (fecha: string, body: Pick<ExecutiveDailyGoal, 'inyeccion' | 'banda' | 'version' | 'areas'>) => request<ExecutiveDailyGoal>(`/api/executive/goals/${fecha}`, { method: 'PUT', body: JSON.stringify(body) }),
   bootstrap: () => request<BootstrapResponse>('/api/bootstrap'),
   createOrder: (order: Order) => post<Order>('/api/orders', order),
   updateOrderDiscount: (orderId: string, discountPercentage: number, discountAuthorized: boolean) =>
@@ -282,8 +267,23 @@ export const dashboardApi = {
   erpMovimientos: (fechaInicio: string, fechaFin: string, limit = 50) => {
     const qs = new URLSearchParams({ fechaInicio, fechaFin, limit: String(limit) });
     return request<MovimientoRow[]>(`/api/erp/movimientos?${qs}`);
-  }
+  },
+
+  // Asistente IA: chat sobre el estado de planta (respuestas ancladas a datos del sistema)
+  aiChat: (message: string, history: AiChatHistoryMessage[]) =>
+    post<AiChatResponse>('/api/ai/chat', { message, history })
 };
+
+export interface AiChatHistoryMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AiChatResponse {
+  reply: string;
+  generatedAt: string;
+  dataDate: string | null;
+}
 
 export function sendApiMutation(task: Promise<unknown>): void {
   task.catch((error) => {

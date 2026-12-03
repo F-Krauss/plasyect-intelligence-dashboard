@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { PaginatedTable } from './TablePagination';
 import { ChevronDown, ChevronUp, Eye, RotateCcw, Archive } from 'lucide-react';
 
 interface Column<T> {
@@ -26,8 +27,6 @@ export function DataTable<T>({
   onRestore,
   idField
 }: DataTableProps<T>) {
-  const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage] = useState(8);
   const [sortKey, setSortKey] = useState<string | null>(null);
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
 
@@ -41,7 +40,7 @@ export function DataTable<T>({
 
       if (typeof valA === 'string') {
         valA = valA.toLowerCase();
-        valB = valB.toLowerCase();
+        valB = String(valB ?? '').toLowerCase();
       }
 
       if (valA < valB) return sortOrder === 'asc' ? -1 : 1;
@@ -50,12 +49,6 @@ export function DataTable<T>({
     });
   }, [data, sortKey, sortOrder]);
 
-  // Pagination
-  const totalPages = Math.ceil(sortedData.length / itemsPerPage) || 1;
-  const paginatedData = sortedData.slice(
-    (currentPage - 1) * itemsPerPage,
-    currentPage * itemsPerPage
-  );
 
   const handleSort = (key: string) => {
     if (sortKey === key) {
@@ -69,14 +62,9 @@ export function DataTable<T>({
   return (
     <div className="bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col justify-between shadow-sm">
       
-      {/* Table Operations */}
-      <div className="p-4 bg-slate-50 border-b border-slate-200 flex justify-between items-center flex-wrap gap-2">
-        <span className="text-xs font-mono font-bold text-slate-500">
-          Mostrando {paginatedData.length} de {data.length} registros totales
-        </span>
-      </div>
+      <PaginatedTable<T> resetKey={`${sortKey}-${sortOrder}`} data={sortedData}>
+        {paginatedData => (
 
-      {/* Grid Table Container */}
       <div className="overflow-x-auto w-full">
         <table className="min-w-full divide-y divide-slate-100">
           <thead className="bg-slate-50">
@@ -108,7 +96,7 @@ export function DataTable<T>({
           <tbody className="divide-y divide-slate-100 bg-white">
             {paginatedData.length === 0 ? (
               <tr>
-                <td colSpan={columns.length + 1} className="px-4 py-12 text-center text-xs text-slate-400 font-medium">
+                <td colSpan={columns.length + (onViewDetails || onArchive || onRestore ? 1 : 0)} className="px-4 py-12 text-center text-xs text-slate-400 font-medium">
                   No se encontraron registros coincidentes con los filtros aplicados.
                 </td>
               </tr>
@@ -163,26 +151,8 @@ export function DataTable<T>({
         </table>
       </div>
 
-      {/* Pagination Footer */}
-      <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
-        <button
-          onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
-          disabled={currentPage === 1}
-          className="px-3 py-1 bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-600 rounded disabled:opacity-40 disabled:pointer-events-none transition-opacity cursor-pointer"
-        >
-          Anterior
-        </button>
-        <div className="text-xs font-mono font-bold text-slate-500">
-          Página <span className="text-blue-600">{currentPage}</span> de {totalPages}
-        </div>
-        <button
-          onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
-          disabled={currentPage === totalPages}
-          className="px-3 py-1 bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-600 rounded disabled:opacity-40 disabled:pointer-events-none transition-opacity cursor-pointer"
-        >
-          Siguiente
-        </button>
-      </div>
+        )}
+      </PaginatedTable>
 
     </div>
   );

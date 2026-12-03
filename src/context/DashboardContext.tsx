@@ -1,13 +1,14 @@
+import { computeWorkingHours } from '../utils/schedule';
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { 
-  Order, 
-  Batch, 
-  Machine, 
-  Band, 
-  QualityDefect, 
-  AuditLog, 
-  Tenant, 
-  Role, 
+import {
+  Order,
+  Batch,
+  Machine,
+  Band,
+  QualityDefect,
+  AuditLog,
+  Tenant,
+  Role,
   UserSession,
   TenantId,
   StageId,
@@ -15,143 +16,19 @@ import {
   PermissionKey,
   ProductionTurn,
   ProductionGoal,
-  ProductionAreaId
+  ProductionAreaId,
+  SemaphoreConfig
 } from '../types';
 import { TENANTS } from '../data/appConfig';
 import { backendEnabled, dashboardApi, sendApiMutation } from '../api/dashboardApi';
 import { clearHeavyLocalCaches, getStoredJson, getStoredString, setStoredJson, setStoredString } from '../utils/storage';
 
-export const ALL_PERMISSION_KEYS: PermissionKey[] = [
-  'dashboard.view',
-  'pipeline_lote.view',
-  'pipeline_pedido.view',
-  'produccion_area.view',
-  'modelos_productos.view',
-  'calidad.view',
-  'inyeccion.view',
-  'banda.view',
-  'aduana_liberacion.view',
-  'embarque.view',
-  'ocr_validacion.view',
-  'reportes_historicos.view',
-  'catalogos.view',
-  'configuracion.view',
-  'produccion_area.create_log',
-  'produccion_area.export',
-  'inyeccion.create_log',
-  'inyeccion.export',
-  'banda.create_log',
-  'banda.export',
-  'configuracion.manage_users',
-  'configuracion.manage_permissions',
-  'configuracion.manage_goals',
-  'configuracion.manage_turns'
-];
-
-export const PERMISSION_LABELS: Record<PermissionKey, string> = {
-  'dashboard.view': 'Ver Dashboard',
-  'pipeline_lote.view': 'Ver Pipeline por Lote',
-  'pipeline_pedido.view': 'Ver Pipeline por Pedido',
-  'produccion_area.view': 'Ver Producción por Área',
-  'modelos_productos.view': 'Ver Modelos y Productos',
-  'calidad.view': 'Ver Calidad',
-  'inyeccion.view': 'Ver Inyección',
-  'banda.view': 'Ver Banda',
-  'aduana_liberacion.view': 'Ver Aduana / Liberación',
-  'embarque.view': 'Ver Embarque',
-  'ocr_validacion.view': 'Ver OCR',
-  'reportes_historicos.view': 'Ver Reportes',
-  'catalogos.view': 'Ver Catálogos',
-  'configuracion.view': 'Ver Configuración',
-  'produccion_area.create_log': 'Crear logs Producción',
-  'produccion_area.export': 'Exportar Producción',
-  'inyeccion.create_log': 'Crear logs Inyección',
-  'inyeccion.export': 'Exportar Inyección',
-  'banda.create_log': 'Crear logs Banda',
-  'banda.export': 'Exportar Banda',
-  'configuracion.manage_users': 'Administrar usuarios',
-  'configuracion.manage_permissions': 'Administrar permisos',
-  'configuracion.manage_goals': 'Administrar metas',
-  'configuracion.manage_turns': 'Administrar turnos'
-};
-
-export const ROLE_PERMISSION_DEFAULTS: Record<Role, PermissionKey[]> = {
-  DIRECTOR_GENERAL: ALL_PERMISSION_KEYS,
-  LIDER_ADMINISTRACION: [
-    'dashboard.view',
-    'pipeline_lote.view',
-    'pipeline_pedido.view',
-    'produccion_area.view',
-    'modelos_productos.view',
-    'reportes_historicos.view',
-    'catalogos.view',
-    'configuracion.view',
-    'produccion_area.export',
-    'inyeccion.export',
-    'banda.export',
-    'configuracion.manage_users',
-    'configuracion.manage_permissions',
-    'configuracion.manage_goals',
-    'configuracion.manage_turns'
-  ],
-  LIDER_INYECCION: [
-    'dashboard.view',
-    'pipeline_lote.view',
-    'produccion_area.view',
-    'inyeccion.view',
-    'banda.view',
-    'produccion_area.create_log',
-    'produccion_area.export',
-    'inyeccion.create_log',
-    'inyeccion.export',
-    'banda.create_log',
-    'banda.export'
-  ],
-  SUPERVISOR_CALIDAD: [
-    'dashboard.view',
-    'pipeline_lote.view',
-    'modelos_productos.view',
-    'calidad.view',
-    'aduana_liberacion.view',
-    'ocr_validacion.view',
-    'reportes_historicos.view'
-  ]
-};
+import { useAuth } from '../auth/AuthContext';
 
 const DEFAULT_TURNS: Omit<ProductionTurn, 'tenantId'>[] = [
   { id: 'turno_manana', code: 'MAÑANA', name: 'Turno Mañana', startTime: '07:00', endTime: '14:59', active: true },
   { id: 'turno_tarde', code: 'TARDE', name: 'Turno Tarde', startTime: '15:00', endTime: '22:59', active: true },
   { id: 'turno_noche', code: 'NOCHE', name: 'Turno Noche', startTime: '23:00', endTime: '06:59', active: true }
-];
-
-const createDefaultUsers = (tenantId: TenantId): AppUser[] => [
-  {
-    id: `usr_${tenantId}_director`,
-    tenantId,
-    username: 'Luis Felipe Bedia',
-    password: 'director123',
-    roles: ['DIRECTOR_GENERAL'],
-    permissionOverrides: {},
-    active: true
-  },
-  {
-    id: `usr_${tenantId}_inyeccion`,
-    tenantId,
-    username: 'Carlos Mendoza',
-    password: 'inyeccion123',
-    roles: ['LIDER_INYECCION'],
-    permissionOverrides: {},
-    active: true
-  },
-  {
-    id: `usr_${tenantId}_calidad`,
-    tenantId,
-    username: 'Elena G.',
-    password: 'calidad123',
-    roles: ['SUPERVISOR_CALIDAD'],
-    permissionOverrides: {},
-    active: true
-  }
 ];
 
 const createDefaultTurns = (tenantId: TenantId): ProductionTurn[] =>
@@ -162,14 +39,9 @@ interface DashboardContextType {
   currentTenant: Tenant;
   setCurrentTenant: (tenantId: TenantId) => void;
   currentUser: UserSession;
-  changeRole: (role: Role) => void;
   users: AppUser[];
   turns: ProductionTurn[];
   productionGoals: ProductionGoal[];
-  addUser: (user: Pick<AppUser, 'username' | 'password' | 'roles'>) => void;
-  updateUser: (userId: string, updates: Partial<Pick<AppUser, 'username' | 'password' | 'roles' | 'permissionOverrides' | 'active'>>) => void;
-  toggleUserActive: (userId: string) => void;
-  activateUser: (userId: string) => void;
   addTurn: (turn: Omit<ProductionTurn, 'id' | 'tenantId'>) => void;
   updateTurn: (turnId: string, updates: Partial<Omit<ProductionTurn, 'id' | 'tenantId'>>) => void;
   addProductionGoal: (goal: Omit<ProductionGoal, 'id' | 'tenantId'>) => void;
@@ -177,14 +49,19 @@ interface DashboardContextType {
   getEffectivePermissions: (user?: AppUser) => Set<PermissionKey>;
   can: (permission: PermissionKey) => boolean;
   getGoalForAreaTurn: (area: ProductionAreaId, turnCode?: string) => ProductionGoal | undefined;
-  verifyOTP: (code: string) => boolean;
-  clear2FA: () => void;
+  dailyProdTarget: number;
+  setDailyProdTarget: (v: number) => void;
+  semaphoreConfig: SemaphoreConfig;
+  setSemaphoreConfig: (v: SemaphoreConfig) => void;
+  workingHours: number;
   orders: Order[];
   batches: Batch[];
   machines: Machine[];
   bands: Band[];
   defects: QualityDefect[];
   audits: AuditLog[];
+  isDataLoading: boolean;
+  dataLoadError: string | null;
   exchangeRate: number;
   setExchangeRate: (rate: number) => void;
   isOffline: boolean;
@@ -211,19 +88,10 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return (getStoredString('plasyect_tenant_id') as TenantId) || 'plasyect_matriz';
   });
   
-  const [currentUser, setCurrentUser] = useState<UserSession>(() => {
-    return getStoredJson<UserSession>('plasyect_user', {
-      username: 'Luis Felipe Bedia',
-      email: 'lf.bedia@gmail.com',
-      role: 'DIRECTOR_GENERAL',
-      require2FA: true,
-      has2FAVerified: true
-    });
-  });
-
-  const [users, setUsers] = useState<AppUser[]>(() => {
-    return getStoredJson<AppUser[]>('plasyect_config_users', createDefaultUsers('plasyect_matriz'));
-  });
+  const auth = useAuth();
+  const users = auth.users;
+  const account = auth.session!.user;
+  const currentUser: UserSession = { id: account.id, username: account.username, email: account.username, role: account.roles[0], roles: account.roles, require2FA: false, has2FAVerified: true };
 
   const [turns, setTurns] = useState<ProductionTurn[]>(() => {
     return getStoredJson<ProductionTurn[]>('plasyect_config_turns', createDefaultTurns('plasyect_matriz'));
@@ -235,6 +103,14 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const [exchangeRate, setExchangeRateState] = useState<number>(() => {
     return parseFloat(getStoredString('plasyect_exchange_rate') || '18.45');
+  });
+
+  const [dailyProdTarget, setDailyProdTargetState] = useState<number>(() => {
+    return parseInt(getStoredString('plasyect_daily_prod_target') || '3300', 10);
+  });
+
+  const [semaphoreConfig, setSemaphoreConfigState] = useState<SemaphoreConfig>(() => {
+    return getStoredJson<SemaphoreConfig>('plasyect_semaphore_config', { greenDays: 7, yellowDays: 4, redDays: 2 });
   });
 
   const [isOffline, setIsOffline] = useState(false);
@@ -249,11 +125,18 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [bands, setBands] = useState<Band[]>([]);
   const [defects, setDefects] = useState<QualityDefect[]>([]);
   const [audits, setAudits] = useState<AuditLog[]>([]);
+  const [isDataLoading, setIsDataLoading] = useState(backendEnabled);
+  const [dataLoadError, setDataLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!backendEnabled) return;
+    if (!backendEnabled) {
+      setIsDataLoading(false);
+      return;
+    }
     clearHeavyLocalCaches();
     let active = true;
+    setIsDataLoading(true);
+    setDataLoadError(null);
     dashboardApi.bootstrap()
       .then(data => {
         if (!active) return;
@@ -266,12 +149,17 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       })
       .catch(error => {
         console.warn('Backend bootstrap failed. No local mock data will be used.', error);
+        if (!active) return;
+        setDataLoadError('No se pudo cargar informacion base.');
         setOrders([]);
         setBatches([]);
         setMachines([]);
         setBands([]);
         setDefects([]);
         setAudits([]);
+      })
+      .finally(() => {
+        if (active) setIsDataLoading(false);
       });
     return () => {
       active = false;
@@ -282,25 +170,6 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     setStoredString('plasyect_tenant_id', currentTenantId);
   }, [currentTenantId]);
-
-  useEffect(() => {
-    setStoredJson('plasyect_user', currentUser);
-  }, [currentUser]);
-
-  useEffect(() => {
-    setUsers(prev => {
-      const hasTenantUsers = prev.some(user => user.tenantId === currentTenantId);
-      return hasTenantUsers ? prev : [...prev, ...createDefaultUsers(currentTenantId)];
-    });
-    setTurns(prev => {
-      const hasTenantTurns = prev.some(turn => turn.tenantId === currentTenantId);
-      return hasTenantTurns ? prev : [...prev, ...createDefaultTurns(currentTenantId)];
-    });
-  }, [currentTenantId]);
-
-  useEffect(() => {
-    setStoredJson('plasyect_config_users', users);
-  }, [users]);
 
   useEffect(() => {
     setStoredJson('plasyect_config_turns', turns);
@@ -319,30 +188,16 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const tenantTurns = turns.filter(turn => turn.tenantId === currentTenantId);
   const tenantGoals = productionGoals.filter(goal => goal.tenantId === currentTenantId);
 
-  const getCurrentAppUser = () => {
-    return tenantUsers.find(user => user.username === currentUser.username && user.active);
-  };
-
-  const getEffectivePermissions = (user?: AppUser) => {
-    const targetUser = user || getCurrentAppUser();
-    const baseRoles = targetUser?.roles || [currentUser.role];
-    const permissionSet = new Set<PermissionKey>();
-
-    baseRoles.forEach(role => {
-      (ROLE_PERMISSION_DEFAULTS[role] || []).forEach(permission => permissionSet.add(permission));
-    });
-
-    if (targetUser?.permissionOverrides) {
-      Object.entries(targetUser.permissionOverrides).forEach(([permission, allowed]) => {
-        if (allowed) permissionSet.add(permission as PermissionKey);
-        else permissionSet.delete(permission as PermissionKey);
-      });
+  const getEffectivePermissions = (user?: AppUser): Set<PermissionKey> => {
+    if (!user) return new Set(auth.session?.permissions ?? []);
+    if (!user.active) return new Set();
+    const permissions = new Set(user.roles.flatMap(role => auth.session!.rolePermissions[role] ?? []));
+    for (const [key, allowed] of Object.entries(user.permissionOverrides)) {
+      if (allowed) permissions.add(key as PermissionKey); else permissions.delete(key as PermissionKey);
     }
-
-    return permissionSet;
+    return permissions;
   };
-
-  const can = (permission: PermissionKey) => getEffectivePermissions().has(permission);
+  const can = (permission: PermissionKey) => auth.session!.permissions.includes(permission);
 
   const getGoalForAreaTurn = (area: ProductionAreaId, turnCode?: string) => {
     const activeTurns = tenantTurns.filter(turn => turn.active);
@@ -350,53 +205,6 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ? activeTurns.find(turn => turn.code === turnCode || turn.name === turnCode || turn.id === turnCode)
       : activeTurns[0];
     return tenantGoals.find(goal => goal.active && goal.area === area && (!matchingTurn || goal.turnId === matchingTurn.id));
-  };
-
-  const addUser = (user: Pick<AppUser, 'username' | 'password' | 'roles'>) => {
-    const newUser: AppUser = {
-      id: `usr_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-      tenantId: currentTenantId,
-      username: user.username,
-      password: user.password,
-      roles: user.roles.length ? user.roles : ['LIDER_INYECCION'],
-      permissionOverrides: {},
-      active: true
-    };
-    setUsers(prev => [newUser, ...prev]);
-    addAuditLog('CONFIG', 'USER_CREATED', `Usuario ${newUser.username} creado con roles ${newUser.roles.join(', ')}`);
-  };
-
-  const updateUser = (userId: string, updates: Partial<Pick<AppUser, 'username' | 'password' | 'roles' | 'permissionOverrides' | 'active'>>) => {
-    setUsers(prev => prev.map(user => {
-      if (user.id !== userId) return user;
-      const updated = { ...user, ...updates };
-      addAuditLog('CONFIG', 'USER_UPDATED', `Usuario ${updated.username} actualizado`);
-      return updated;
-    }));
-  };
-
-  const toggleUserActive = (userId: string) => {
-    setUsers(prev => prev.map(user => {
-      if (user.id !== userId) return user;
-      const updated = { ...user, active: !user.active };
-      addAuditLog('CONFIG', updated.active ? 'USER_ENABLED' : 'USER_DISABLED', `Usuario ${updated.username} ${updated.active ? 'activado' : 'desactivado'}`);
-      return updated;
-    }));
-  };
-
-  const activateUser = (userId: string) => {
-    const target = users.find(user => user.id === userId);
-    if (!target) return;
-    const primaryRole = target.roles[0] || 'LIDER_INYECCION';
-    const sensitive = primaryRole === 'DIRECTOR_GENERAL' || primaryRole === 'LIDER_ADMINISTRACION';
-    setCurrentUser({
-      username: target.username,
-      email: `${target.username.toLowerCase().replace(/\s+/g, '.')}@plasyect.local`,
-      role: primaryRole,
-      require2FA: sensitive,
-      has2FAVerified: !sensitive
-    });
-    addAuditLog('AUTH', 'USER_ACTIVATED', `Usuario activo cambiado a ${target.username}`);
   };
 
   const addTurn = (turn: Omit<ProductionTurn, 'id' | 'tenantId'>) => {
@@ -443,6 +251,19 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     addAuditLog('CONFIG', 'EXCHANGE_RATE_CHANGED', `Tasa de cambio manual establecida en $${rate} MXN/USD`);
   };
 
+  const setDailyProdTarget = (v: number) => {
+    setDailyProdTargetState(v);
+    setStoredString('plasyect_daily_prod_target', v.toString());
+  };
+
+  const setSemaphoreConfig = (v: SemaphoreConfig) => {
+    setSemaphoreConfigState(v);
+    setStoredJson('plasyect_semaphore_config', v);
+  };
+
+
+  const workingHours = computeWorkingHours(tenantTurns.filter(t => t.active));
+
   const addAuditLog = (module: string, event: string, details: string) => {
     const newLog: AuditLog = {
       id: `aud_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
@@ -474,39 +295,6 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setAudits(prev => [newLog, ...prev]);
   };
 
-  const changeRole = (role: Role) => {
-    const sensitive = role === 'DIRECTOR_GENERAL' || role === 'LIDER_ADMINISTRACION';
-    setCurrentUser({
-      username: currentUser.username,
-      email: currentUser.email,
-      role,
-      require2FA: sensitive,
-      has2FAVerified: !sensitive // If sensitive, they must verify OTP in the UI
-    });
-    addAuditLog('AUTH', 'ROLE_SWITCH', `Cambio de rol de usuario a: ${role} ${sensitive ? '(Requiere verificación 2FA por email)' : ''}`);
-  };
-
-  const verifyOTP = (code: string) => {
-    // Simulated OTP verification. Our secret debug OTP is '123456'.
-    if (code === '123456' || code === '654321') {
-      setCurrentUser(prev => ({
-        ...prev,
-        has2FAVerified: true
-      }));
-      addAuditLog('AUTH', '2FA_VERIFICATION_SUCCESS', `Validación OTP exitosa para rol ${currentUser.role}`);
-      return true;
-    }
-    addAuditLog('AUTH', '2FA_VERIFICATION_FAILED', `Intento fallido de validación OTP para ${currentUser.role}`);
-    return false;
-  };
-
-  const clear2FA = () => {
-    setCurrentUser(prev => ({
-      ...prev,
-      has2FAVerified: false
-    }));
-  };
-
   const toggleOffline = () => {
     setIsOffline(prev => {
       const next = !prev;
@@ -529,6 +317,7 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // Business Actions
   const addOrder = (order: Partial<Order>) => {
+    if (!can('orders.manage')) return;
     const ocrOrder = order as Partial<Order> & { modelo?: string };
     const newOrder: Order = {
       id: order.id || `PED-ERP-${Date.now()}`,
@@ -561,6 +350,7 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const updateOrderDiscount = (orderId: string, discount: number, authorized: boolean) => {
+    if (!can('orders.authorize_discount')) return;
     setOrders(prev => prev.map(o => {
       if (o.id === orderId) {
         const updated = {
@@ -581,10 +371,11 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const moveBatchStage = (batchId: string, nextStage: StageId) => {
+    if (!can('batches.manage')) return;
     setBatches(prev => prev.map(b => {
       if (b.id === batchId) {
         const prevStage = b.stage;
-        const isDelivered = nextStage === 'embarque';
+        const isDelivered = nextStage === 'facturacion';
         const updated = {
           ...b,
           stage: nextStage,
@@ -610,6 +401,7 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const updateBatchStatus = (batchId: string, status: Batch['status']) => {
+    if (!can('batches.manage')) return;
     setBatches(prev => prev.map(b => {
       if (b.id === batchId) {
         const prevStatus = b.status;
@@ -625,6 +417,7 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addBatch = (batch: Partial<Batch>) => {
+    if (!can('batches.manage')) return;
     const newBatch: Batch = {
       id: batch.id || `LOTE-ERP-${Date.now()}`,
       tenantId: currentTenantId,
@@ -656,6 +449,7 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const softDeleteBatch = (batchId: string) => {
+    if (!can('batches.manage')) return;
     setBatches(prev => prev.map(b => {
       if (b.id === batchId) {
         addAuditLog('PRODUCCION', 'BATCH_ARCHIVED', `Lote ${batchId} ARCHIVADO. Purga automática programada en 30 días.`);
@@ -667,6 +461,7 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const restoreBatch = (batchId: string) => {
+    if (!can('batches.manage')) return;
     setBatches(prev => prev.map(b => {
       if (b.id === batchId) {
         addAuditLog('PRODUCCION', 'BATCH_RESTORED', `Lote ${batchId} RESTAURADO desde el archivo.`);
@@ -679,6 +474,7 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const addDefect = (defect: Partial<QualityDefect>) => {
+    if (!can('quality.manage')) return;
     const newDefect: QualityDefect = {
       id: `def_${Date.now()}`,
       batchId: defect.batchId || '',
@@ -706,6 +502,7 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const resolveDefect = (defectId: string) => {
+    if (!can('quality.manage')) return;
     setDefects(prev => prev.map(d => {
       if (d.id === defectId) {
         addAuditLog('CALIDAD', 'DEFECT_RESOLVED', `Defecto ${d.defectType} resuelto por inspector en Lote ${d.batchId}`);
@@ -722,14 +519,9 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       currentTenant,
       setCurrentTenant: setTenantIdAndLog,
       currentUser,
-      changeRole,
       users: tenantUsers,
       turns: tenantTurns,
       productionGoals: tenantGoals,
-      addUser,
-      updateUser,
-      toggleUserActive,
-      activateUser,
       addTurn,
       updateTurn,
       addProductionGoal,
@@ -737,14 +529,19 @@ export const DashboardProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       getEffectivePermissions,
       can,
       getGoalForAreaTurn,
-      verifyOTP,
-      clear2FA,
+      dailyProdTarget,
+      setDailyProdTarget,
+      semaphoreConfig,
+      setSemaphoreConfig,
+      workingHours,
       orders,
       batches,
       machines,
       bands,
       defects,
       audits,
+      isDataLoading,
+      dataLoadError,
       exchangeRate,
       setExchangeRate,
       isOffline,

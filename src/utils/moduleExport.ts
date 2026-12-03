@@ -115,12 +115,17 @@ const collectTables = ({ rootId, moduleName, tenantName }: ModuleExportOptions):
   const root = document.getElementById(rootId);
   if (!root) throw new Error(`No existe el modulo exportable: ${rootId}`);
 
-  const tables = Array.from(root.querySelectorAll('table'))
-    .map((table, index) => ({
-      name: findTableName(table, index),
-      rows: tableRows(table)
-    }))
-    .filter(table => table.rows.length > 0);
+  // Temporarily render every filtered row so exports remain independent of the visible page.
+  const paginatedTables = Array.from(root.querySelectorAll('[data-paginated-table]'));
+  let tables: ExportTable[];
+  try {
+    paginatedTables.forEach(node => node.dispatchEvent(new CustomEvent('table-export', { detail: true })));
+    tables = Array.from(root.querySelectorAll('table'))
+      .map((table, index) => ({ name: findTableName(table, index), rows: tableRows(table) }))
+      .filter(table => table.rows.length > 0);
+  } finally {
+    paginatedTables.forEach(node => node.dispatchEvent(new CustomEvent('table-export', { detail: false })));
+  }
 
   if (tables.length > 0) return tables;
 

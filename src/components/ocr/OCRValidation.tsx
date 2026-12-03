@@ -34,6 +34,7 @@ interface LocalDocument {
   estado: OcrStatus;
   fields: Record<string, DynamicField>;
   schema: LetterSchema;
+  tables?: Record<string, unknown[]>;
   detectedCount: number;
   averageConfidence: number;
   aprobador?: string;
@@ -293,7 +294,8 @@ export const OCRValidation: React.FC = () => {
   const streamAbortRef = useRef<AbortController | null>(null);
 
   const activeDoc = documents.find(d => d.id === activeDocId) || documents[0];
-  const activeSchema = selectedType?.schema?.fields?.length ? selectedType.schema : EMPTY_SCHEMA;
+  const uploadSchema = selectedType?.schema ?? EMPTY_SCHEMA;
+  const activeSchema = activeDoc?.schema ?? uploadSchema;
 
   // Load letter types on mount
   useEffect(() => {
@@ -310,10 +312,12 @@ export const OCRValidation: React.FC = () => {
   // Reload letter type schema when selection changes
   useEffect(() => {
     if (!ocrEnabled || !selectedTypeId) return;
-    fetchLetterType(selectedTypeId).then(t => setSelectedType(t)).catch(() => {
+    let cancelled = false;
+    fetchLetterType(selectedTypeId).then(t => { if (!cancelled) setSelectedType(t); }).catch(() => {
       const t = letterTypes.find(x => x.id === selectedTypeId);
-      if (t) setSelectedType(t);
+      if (!cancelled && t) setSelectedType(t);
     });
+    return () => { cancelled = true; };
   }, [selectedTypeId]);
 
   // Load responsables when type changes
@@ -332,9 +336,14 @@ export const OCRValidation: React.FC = () => {
       setDocuments([]);
       return;
     }
-    fetchReports({ limit: 30 }).then(reports => {
-      const docs: LocalDocument[] = reports.map(r => {
-        const schema = (selectedType?.schema?.fields?.length ? selectedType.schema : EMPTY_SCHEMA) as LetterSchema;
+    let cancelled = false;
+    fetchReports({ limit: 30 }).then(async reports => {
+      const schemas = new Map<string, Promise<LetterType>>();
+      for (const report of reports) {
+        if (!schemas.has(report.letra_tipo_id)) schemas.set(report.letra_tipo_id, fetchLetterType(report.letra_tipo_id));
+      }
+      const docs: LocalDocument[] = await Promise.all(reports.map(async r => {
+        const schema = (await schemas.get(r.letra_tipo_id))?.schema ?? EMPTY_SCHEMA;
         const data = (r.datos_corregidos?.data && Object.keys(r.datos_corregidos.data).length
           ? r.datos_corregidos.data
           : r.datos_extraidos?.data) || {};
@@ -348,16 +357,19 @@ export const OCRValidation: React.FC = () => {
           estado: r.estado as OcrStatus,
           fields: fieldsFromExtraction(schema, data as Record<string, unknown>),
           schema,
+          tables: r.datos_corregidos?.tables ?? r.datos_extraidos?.tables ?? {},
           detectedCount: Object.values(data).filter(v => v != null && v !== '').length,
           averageConfidence: r.confianza_promedio || 0,
           aprobador: r.aprobador || undefined,
           reporteId: r.id,
           alerts: r.alertas,
         };
-      });
+      }));
+      if (cancelled) return;
       setDocuments(docs);
       if (docs.length > 0) setActiveDocId(docs[0].id);
-    }).catch(() => {});
+    }).catch(error => { if (!cancelled) setApiError(`No se pudieron cargar los reportes: ${error.message}`); });
+    return () => { cancelled = true; };
   }, []);
 
   const handleFileSelect = (file: File) => {
@@ -389,7 +401,7 @@ export const OCRValidation: React.FC = () => {
           setIsUploading(false);
         });
     } else {
-      startExtraction(file, activeSchema);
+      startExtraction(file, uploadSchema);
     }
   };
 
@@ -437,6 +449,7 @@ export const OCRValidation: React.FC = () => {
               ...d,
               estado: 'ocr_completado',
               fields: fieldsFromExtraction(schema, result.data),
+              tables: result.tables ?? {},
               detectedCount: Object.values(result.data).filter(v => v != null && v !== '').length,
               averageConfidence: result.confianza_promedio || 0,
               reporteId: result.reporte_id,
@@ -477,7 +490,7 @@ export const OCRValidation: React.FC = () => {
       correctedData[k] = v.value;
     }
     try {
-      await updateReport(activeDoc.reporteId, { datos_corregidos: { data: correctedData, tables: {} } });
+      await updateReport(activeDoc.reporteId, { datos_corregidos: { data: correctedData, tables: activeDoc.tables ?? {} } });
       addAuditLog('OCR_VALIDATION', 'CORRECTIONS_SAVED', `Correcciones guardadas para ${activeDoc.fileName}`);
     } catch (e: unknown) {
       setApiError((e as Error).message);

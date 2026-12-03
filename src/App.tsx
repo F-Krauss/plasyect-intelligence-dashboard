@@ -3,6 +3,8 @@
  * @license Apache-2.0
  */
 
+import { AuthProvider, useAuth } from './auth/AuthContext';
+import { LoginScreen } from './auth/LoginScreen';
 import { useEffect, useRef, useState } from 'react';
 import { DashboardProvider, useDashboard } from './context/DashboardContext';
 import { Sidebar } from './components/Sidebar';
@@ -24,6 +26,7 @@ import {
   CatalogosView,
   ConfiguracionView 
 } from './views/ViewRegistry';
+import { AsistenteIAWidget } from './components/AsistenteIAWidget';
 import { motion, AnimatePresence } from 'motion/react';
 import { PermissionKey } from './types';
 
@@ -61,6 +64,23 @@ const TAB_LABELS: Record<string, string> = {
   configuracion: 'Configuracion'
 };
 
+const MODULE_TITLES: Record<string, string> = {
+  'dashboard': 'Plasyect Torre de Control',
+  'pipeline-lote': 'Pipeline de Lotes en Tiempo Real',
+  'pipeline-pedido': 'Pipeline de Pedidos Consolidado',
+  'produccion-area': 'Monitoreo de Producción y Eficiencia',
+  'modelos-productos': 'Performance Analítico de Modelos y Productos',
+  'calidad': 'Aduana de Control de Calidad EVA y Mermas',
+  'inyeccion': 'Aduana de Inyección y Eficiencia de Prensas',
+  'banda': 'Pantalla de Banda - Plastisol e Inspección',
+  'aduana-liberacion': 'Aduana / Liberación de Lotes',
+  'embarque': 'Embarques y Manifiestos',
+  'ocr-validacion': 'Visor de Reconocimiento de Datos (OCR)',
+  'reportes-historicos': 'Reportes Históricos y Auditoría Global',
+  'catalogos': 'Catálogo General de Clientes',
+  'configuracion': 'Configuración Global Plasyect Intelligence',
+};
+
 function LoadingScreen({ label = 'Cargando sistema', mode = 'full' }: { label?: string; mode?: 'full' | 'module' }) {
   return (
     <motion.div
@@ -95,18 +115,12 @@ function LoadingScreen({ label = 'Cargando sistema', mode = 'full' }: { label?: 
 function DashboardLayout() {
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [bootLoading, setBootLoading] = useState(true);
   const [moduleLoading, setModuleLoading] = useState(false);
   const [loadingModuleLabel, setLoadingModuleLabel] = useState(TAB_LABELS.dashboard);
   const mainRef = useRef<HTMLElement | null>(null);
   const tabChangeTimerRef = useRef<number | null>(null);
   const moduleLoadingTimerRef = useRef<number | null>(null);
-  const { can } = useDashboard();
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => setBootLoading(false), 650);
-    return () => window.clearTimeout(timer);
-  }, []);
+  const { can, isDataLoading } = useDashboard();
 
   useEffect(() => {
     return () => {
@@ -181,12 +195,16 @@ function DashboardLayout() {
     }
   };
 
+  if (isDataLoading) {
+    return (
+      <div className="relative h-screen w-screen bg-slate-955 text-slate-200 overflow-hidden font-sans">
+        <LoadingScreen label="Cargando informacion" />
+      </div>
+    );
+  }
+
   return (
     <div className="relative flex h-screen w-screen bg-slate-955 text-slate-200 overflow-hidden font-sans selection:bg-blue-500 selection:text-white">
-      <AnimatePresence>
-        {bootLoading && <LoadingScreen label="Iniciando sesion" />}
-      </AnimatePresence>
-
       {/* Mobile sidebar backdrop */}
       {mobileSidebarOpen && (
         <div
@@ -207,7 +225,7 @@ function DashboardLayout() {
       <div className="flex-1 flex flex-col h-screen overflow-hidden min-w-0">
 
         {/* Superior Header panel */}
-        <Header onMenuClick={() => setMobileSidebarOpen(true)} />
+        <Header title={MODULE_TITLES[currentTab] || TAB_LABELS[currentTab]} onMenuClick={() => setMobileSidebarOpen(true)} />
 
         {/* Scrollable contents container */}
         <main ref={mainRef} className="relative flex-1 overflow-y-auto p-3 sm:p-4 md:p-6 bg-slate-955">
@@ -237,14 +255,17 @@ function DashboardLayout() {
 
       </div>
 
+      {can('dashboard.view') && <AsistenteIAWidget />}
     </div>
   );
 }
 
+function AuthenticatedApp() {
+  const { session, loading } = useAuth();
+  if (loading) return <div className="relative min-h-dvh bg-slate-50"><LoadingScreen label="Verificando sesión" /></div>;
+  if (!session) return <LoginScreen />;
+  return <DashboardProvider key={session.user.id}><DashboardLayout /></DashboardProvider>;
+}
 export default function App() {
-  return (
-    <DashboardProvider>
-      <DashboardLayout />
-    </DashboardProvider>
-  );
+  return <AuthProvider><AuthenticatedApp /></AuthProvider>;
 }

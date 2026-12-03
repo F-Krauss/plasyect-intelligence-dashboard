@@ -9,6 +9,15 @@ export type Role =
   | 'SUPERVISOR_CALIDAD';
 
 export type PermissionKey =
+  | 'produccion_area.project_almacen'
+  | 'produccion_area.project_inyeccion'
+  | 'produccion_area.project_calidad'
+  | 'produccion_area.project_aduana'
+  | 'produccion_area.project_banda'
+  | 'produccion_area.project_embarque'
+  | 'produccion_area.project_entregas'
+  | 'produccion_area.project_salidas_tercera'
+
   | 'dashboard.view'
   | 'pipeline_lote.view'
   | 'pipeline_pedido.view'
@@ -32,18 +41,27 @@ export type PermissionKey =
   | 'configuracion.manage_users'
   | 'configuracion.manage_permissions'
   | 'configuracion.manage_goals'
-  | 'configuracion.manage_turns';
+  | 'configuracion.manage_turns'
+  | 'orders.manage'
+  | 'orders.authorize_discount'
+  | 'batches.manage'
+  | 'quality.manage'
+  | 'ocr.manage';
 
 export type ProductionAreaId =
+  | 'calidad'
   | 'almacen'
   | 'inyeccion'
   | 'aduana'
   | 'banda'
   | 'embarque'
+  | 'facturacion'
   | 'entregas'
   | 'salidas_tercera';
 
 export interface UserSession {
+  id?: string;
+  roles?: Role[];
   username: string;
   email: string;
   role: Role;
@@ -55,7 +73,6 @@ export interface AppUser {
   id: string;
   tenantId: TenantId;
   username: string;
-  password: string;
   roles: Role[];
   permissionOverrides: Partial<Record<PermissionKey, boolean>>;
   active: boolean;
@@ -70,6 +87,13 @@ export interface ProductionTurn {
   endTime: string;
   active: boolean;
   responsableUserId?: string;
+  areaId?: ProductionAreaId;
+}
+
+export interface SemaphoreConfig {
+  greenDays: number;
+  yellowDays: number;
+  redDays: number;
 }
 
 export interface ProductionGoal {
@@ -100,7 +124,8 @@ export type StageId =
   | 'estabilizacion' 
   | 'aduana' 
   | 'banda' 
-  | 'embarque';
+  | 'embarque'
+  | 'facturacion';
 
 export interface Stage {
   id: StageId;
@@ -160,6 +185,14 @@ export interface Order {
   responsable?: string;
   porcentajeAvance?: number;
   riesgoEntrega?: 'BAJO' | 'MEDIO' | 'ALTO' | 'VENCIDO';
+  rfc?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  origin?: string | null;
+  creditDays?: number | null;
+  notes?: string | null;
+  plannedPairsBySize?: Record<string, number>;
+  shippedPairsBySize?: Record<string, number>;
 }
 
 export interface Batch {
@@ -181,14 +214,19 @@ export interface Batch {
   cycleTimeSeconds: number;
   status: 'OPTIMO' | 'ALERTA' | 'CRITICO' | 'DETENIDO' | 'ARCHIVADO' | 'ENTREGADO';
   archivedAt?: string; // Soft delete tracking
+  createdAt?: string;
+  clientName?: string;
   defectRate: number;
   lastUpdate: string;
 
   // Campos opcionales en español poblados desde FDB / OCR
   idLote?: string;
+  programa?: number;
+  lote?: number;
   tarjetaViajera?: string;
   codigoBarras?: string;
   cliente?: string;
+  oc?: string;
   modelo?: string;
   totalPares?: number;
   etapaActual?: StageId;
@@ -201,6 +239,9 @@ export interface Batch {
   estatus?: 'OPTIMO' | 'ALERTA' | 'CRITICO' | 'DETENIDO' | 'ARCHIVADO' | 'ENTREGADO';
   responsableActual?: string;
   observaciones?: string;
+  corrida?: string;
+  tarjetaImpresa?: boolean;
+  paresPorTalla?: Record<string, number>;
 
   // Zona previa / actual reales tomadas de los escaneos de la Tarjeta Viajera (ERP BixApp).
   // Cuando vienen del ERP llevan el nombre del departamento (DEPA); si no, la vista las

@@ -18,3 +18,9 @@ View your app in AI Studio: https://ai.studio/apps/382486ba-5351-42db-9d67-abb88
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
 3. Run the app:
    `npm run dev`
+
+## Claude Enterprise MCP
+
+El backend incluye un servidor MCP remoto independiente, con acceso compartido
+de consulta a los datos reales de Plasyect. Ver [configuración, despliegue y
+conexión desde Claude Enterprise](docs/claude-enterprise-mcp.md).
