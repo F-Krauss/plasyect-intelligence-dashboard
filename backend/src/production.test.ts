@@ -17,6 +17,22 @@ describe('BigZap scan exits',()=>{
   it('keeps third-party exits separate and records shipping only after exit',()=>{
     expect(productionExits([scan(1,'39','40'),scan(2,'40','50')]).map(x=>x.area)).toEqual(['SALIDAS_TERCERA','EMBARQUE']);
   });
+  it('preserves historical Banda output across the plant-day cutoff without double credit', () => {
+    const historical = { ...scan(1, '35', '39'), escaneado_at: '2026-11-26T05:59:59Z' };
+    const lateShipping = { ...scan(1, '35', '40'), escaneado_at: '2026-11-26T06:00:00Z' };
+    expect(productionExits([lateShipping, historical])).toEqual([{ ...historical, area: 'BANDA' }]);
+  });
+  it('counts Banda only at Embarque after the cutoff and still classifies Terceras and shipping', () => {
+    const events = productionExits([
+      scan(1, '30', '35', '26'), scan(1, '35', '40', '27'), scan(1, '35', '40', '28'),
+      scan(2, '30', '40', '26'), scan(3, '30', '35', '26'),
+      scan(4, '35', '39', '26'), scan(4, '39', '40', '27'), scan(4, '40', '50', '28'),
+      scan(5, '30', '25', '26')
+    ]);
+    expect(events.map(({ lote, area, depto }) => [lote, area, depto])).toEqual([
+      [1, 'BANDA', '40'], [2, 'BANDA', '40'], [4, 'SALIDAS_TERCERA', '40'], [4, 'EMBARQUE', '50']
+    ]);
+  });
 });
 
 it('a fully produced order remains open until its pairs have an exit scan', () => {
