@@ -1,4 +1,4 @@
-import type { Batch, Order, TenantId } from './domain.js';
+import type { Batch, Order, StageId, TenantId } from './domain.js';
 
 /**
  * Convierte las tarjetas viajeras / pedidos reales de BixApp (sincronizados en
@@ -7,8 +7,6 @@ import type { Batch, Order, TenantId } from './domain.js';
  * reales sin cambios.
  */
 
-type StageId = 'alta_pedido' | 'almacen' | 'inyeccion' | 'estabilizacion' | 'aduana' | 'banda' | 'embarque' | 'facturacion';
-
 const STAGE_ORDER: StageId[] = [
   'alta_pedido',
   'almacen',
@@ -16,6 +14,7 @@ const STAGE_ORDER: StageId[] = [
   'estabilizacion',
   'aduana',
   'banda',
+  'almacen_pt',
   'embarque',
   'facturacion'
 ];
@@ -28,7 +27,7 @@ const DEPTO_STAGE: Record<string, StageId> = {
   '20': 'estabilizacion',
   '25': 'aduana',
   '30': 'banda',
-  '35': 'banda',
+  '35': 'almacen_pt',
   '39': 'banda',
   '40': 'embarque',
   '50': 'facturacion'
@@ -89,6 +88,7 @@ export interface PedidoRow {
 }
 
 function resolveStage(row: TarjetaViajeraRow): StageId {
+  if (row.status_depto === '35') return 'almacen_pt';
   if (row.stage_id && STAGE_ORDER.includes(row.stage_id as StageId)) return row.stage_id as StageId;
   if (row.status_depto && DEPTO_STAGE[row.status_depto]) return DEPTO_STAGE[row.status_depto];
   if (row.zona_actual && DEPTO_STAGE[row.zona_actual]) return DEPTO_STAGE[row.zona_actual];

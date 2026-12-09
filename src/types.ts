@@ -14,6 +14,7 @@ export type PermissionKey =
   | 'produccion_area.project_calidad'
   | 'produccion_area.project_aduana'
   | 'produccion_area.project_banda'
+  | 'produccion_area.project_almacen_pt'
   | 'produccion_area.project_embarque'
   | 'produccion_area.project_entregas'
   | 'produccion_area.project_salidas_tercera'
@@ -54,6 +55,7 @@ export type ProductionAreaId =
   | 'inyeccion'
   | 'aduana'
   | 'banda'
+  | 'almacen_pt'
   | 'embarque'
   | 'facturacion'
   | 'entregas'
@@ -124,6 +126,7 @@ export type StageId =
   | 'estabilizacion' 
   | 'aduana' 
   | 'banda' 
+  | 'almacen_pt'
   | 'embarque'
   | 'facturacion';
 

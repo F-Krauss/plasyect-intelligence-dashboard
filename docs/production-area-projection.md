@@ -32,16 +32,25 @@ producción y existencias del área solicitada. No hay credenciales en la URL.
   de diez minutos. La barra contrasta producción/meta con el avance de la jornada.
 - **Cantidad de pares**: snapshot actual de tarjetas `LOTCAB` no canceladas,
   independiente de filtros de producción. No se calcula restando entradas y salidas.
-  Almacén=10, Inyección=15, Calidad=20, Aduana=25, Banda=30/35,
-  Terceras=39, Embarque=40 y Facturación/Entregas=50. Cada tarjeta pertenece a un
-  solo grupo. El Pipeline conserva su agrupación Banda=30/35/39; comparar su cifra
-  con Banda + Terceras de este módulo. Programación=01 queda fuera de estas áreas.
+  Almacén=10, Inyección=15, Calidad=20, Aduana=25, Banda=30, Almacén PT=35,
+  Terceras=39, Embarque=40 y Facturación/Entregas=50. En los pipelines, Banda
+  sigue agrupando 30 y 39. Programación=01 queda fuera de las áreas de producción.
 
-El módulo conserva sus indicadores de producción del período y añade la cantidad
-actual, con desglose por área y corte de sincronización. Por la corrección del
-usuario del 6 de noviembre, **Cantidad de pares en la pantalla completa** muestra
-los pares producidos por escaneo de hoy en el área seleccionada, igual que
-**Pares producidos**. El KPI de existencias del módulo conserva su definición.
+## Almacén PT en V4
+
+- **Pares producidos** cuenta la primera salida `35→40` de cada tarjeta
+  programa/lote, con la fecha y hora del escaneo de `AVANCE`. Usa los pares de
+  `LOTCAB` y recurre a `PTLOTCAB` cuando la tarjeta ya salió de `LOTCAB`.
+- **Pares dentro de la etapa** usa las tarjetas no canceladas con estado 35 en
+  el corte actual de `LOTCAB`. Se puede consultar junto a las salidas en el
+  ejecutivo, en Producción por Área y en la proyección de Almacén PT.
+- Banda cuenta `30→35` o `30→40` desde el 26 de noviembre de 2026 en hora de
+  planta. Antes de ese corte conserva su atribución histórica, que incluía
+  salidas desde 35. Los totales por área representan pasos de producción, por
+  lo que una tarjeta puede contribuir a más de un área.
+- La migración `014_almacen_pt.sql` actualiza el mapeo del departamento 35 y
+  habilita su proyección en los roles existentes que administran permisos.
+  Los demás roles pueden recibir el permiso desde Configuración.
 
 ## Integración y publicación
 

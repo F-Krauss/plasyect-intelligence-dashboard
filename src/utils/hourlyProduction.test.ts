@@ -54,3 +54,13 @@ test('empty inputs and zero goals do not produce invalid compliance', () => {
   assert.deepEqual(summarizeHourlyProduction([]), { hourly: [], totalReal: 0, totalTarget: 0, compliance: 0 });
   assert.equal(summarizeHourlyProduction([row('11:00', 100, { metaHora: 0 })]).compliance, 0);
 });
+
+test('counts production without a target in volume but excludes it from goal compliance', () => {
+  const result = summarizeHourlyProduction([
+    row('16:00', 260, { area: 'banda', metaHora: 620 }),
+    row('16:00', 74, { area: 'almacen_pt', metaHora: 0 })
+  ]);
+  assert.equal(result.totalReal, 334);
+  assert.equal(result.totalTarget, 620);
+  assert.equal(result.compliance, 42);
+});

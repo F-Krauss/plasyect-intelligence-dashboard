@@ -51,6 +51,16 @@ describe('mapTarjetaToBatch', () => {
     expect(batch.zonaActual).toBe('EMBARQUE');
   });
 
+  it('classifies BigZap status 35 as Almacén PT even with the old catalog mapping', () => {
+    const batch = mapTarjetaToBatch(
+      { ...sampleRow, status_depto: '35', stage_id: 'banda' },
+      'plasyect_matriz'
+    );
+    expect(batch.stage).toBe('almacen_pt');
+    expect(batch.etapaActual).toBe('almacen_pt');
+    expect(batch.paresEnEtapa).toBe(456);
+  });
+
   it('maps depto 50 to facturacion and keeps delivered status', () => {
     const batch = mapTarjetaToBatch(
       { ...sampleRow, status_depto: '50', status_depto_nombre: 'FACTURACION', stage_id: 'facturacion', zona_actual: '50', zona_actual_nombre: 'FACTURACION' },

@@ -9,7 +9,7 @@ export const entitySchema = z.object({
 export const patchSchema = z.record(z.string(), z.unknown());
 
 export const stageBodySchema = z.object({
-  stage: z.enum(['alta_pedido', 'almacen', 'inyeccion', 'estabilizacion', 'aduana', 'banda', 'embarque'])
+  stage: z.enum(['alta_pedido', 'almacen', 'inyeccion', 'estabilizacion', 'aduana', 'banda', 'almacen_pt', 'embarque'])
 });
 
 export const statusBodySchema = z.object({

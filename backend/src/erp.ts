@@ -1,4 +1,4 @@
-import { AREA_STOCK_SQL, SCAN_EXITS_CTE } from './production.js';
+import { AREA_STOCK_SQL, BANDA_PT_EFFECTIVE_AT, SCAN_EXITS_CTE } from './production.js';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { config, hasDatabaseUrl, hasSupabaseConfig } from './config.js';
 import { getPool } from './db.js';
@@ -109,7 +109,7 @@ export interface ModelPerformanceRow {
   entregasCumplidas: number;
   entregasTotal: number;
   entregaCumplida: boolean;
-  etapaActiva: 'Inyección' | 'Calidad' | 'Estabilización' | 'Aduana' | 'Banda' | 'Embarque' | 'Facturación' | 'Almacén';
+  etapaActiva: 'Inyección' | 'Calidad' | 'Estabilización' | 'Aduana' | 'Banda' | 'Almacén PT' | 'Embarque' | 'Facturación' | 'Almacén';
   estatus: 'Active' | 'Warning' | 'Critical';
 }
 
@@ -293,8 +293,8 @@ function stageFromDepto(depto: unknown): ModelPerformanceRow['etapaActiva'] {
     case '20': return 'Calidad';
     case '25': return 'Aduana';
     case '30':
-    case '35':
     case '39': return 'Banda';
+    case '35': return 'Almacén PT';
     case '40': return 'Embarque';
     case '50': return 'Facturación';
     default: return 'Estabilización';
@@ -319,6 +319,7 @@ const STAGE_WEIGHTS: Record<string, number> = {
   estabilizacion: 57,
   aduana: 71,
   banda: 86,
+  almacen_pt: 87,
   embarque: 88,
   facturacion: 100
 };
@@ -332,6 +333,7 @@ const STAGE_NAMES: Record<string, string> = {
   estabilizacion: 'Calidad',
   aduana: 'Aduana',
   banda: 'Banda',
+  almacen_pt: 'Almacén PT',
   embarque: 'Embarque',
   facturacion: 'Facturación'
 };
@@ -341,6 +343,7 @@ const EMPTY_STAGE_PAIRS: Record<string, number> = Object.fromEntries(
 );
 
 function stageIdFromDepto(depto: unknown, stageId?: unknown): string {
+  if (depto === '35') return 'almacen_pt';
   const explicit = String(stageId ?? '').trim();
   if (explicit && STAGE_WEIGHTS[explicit] !== undefined) return explicit;
   switch (String(depto ?? '').trim()) {
@@ -350,7 +353,6 @@ function stageIdFromDepto(depto: unknown, stageId?: unknown): string {
     case '20': return 'estabilizacion';
     case '25': return 'aduana';
     case '30':
-    case '35':
     case '39': return 'banda';
     case '40': return 'embarque';
     case '50': return 'facturacion';
@@ -655,23 +657,32 @@ class PgErpService implements ErpService {
              ELSE '3'
            END AS turno,
            c.meta_hora,
-           COALESCE(SUM(l.pares), 0)::int AS produccion_real,
-           COALESCE(e.nombre, l.estilo, 'Varios') AS modelo,
-           COALESCE(cb.nombre, l.piecol, l.combina, 'N/D') AS color
+           COALESCE(l.pares, pt.pares, 0)::int AS produccion_real,
+           COALESCE(e.nombre, l.estilo, pt.estilo, 'Varios') AS modelo,
+           COALESCE(cb.nombre, l.piecol, pt.piecol, l.combina, pt.combina, 'N/D') AS color
          FROM completed_local c
-         JOIN public.bigzap_lotes l ON l.programa = c.programa AND l.lote = c.lote
-         LEFT JOIN public.bigzap_estilos e ON e.codigo = l.estilo
-         LEFT JOIN public.bigzap_combinaciones cb ON cb.codigo = coalesce(l.combina, l.piecol)
+         LEFT JOIN public.bigzap_lotes l ON l.programa = c.programa AND l.lote = c.lote
+         -- Keep the scan's production when the card moved out of LOTCAB into PTLOTCAB.
+         LEFT JOIN public.bigzap_pt_lotes pt ON pt.programa = c.programa AND pt.lote = c.lote
+           AND l.lote IS NULL
+           AND (c.area = 'ALMACEN_PT' OR (c.area = 'BANDA' AND c.event_at >= timestamptz '${BANDA_PT_EFFECTIVE_AT}'))
+         LEFT JOIN public.bigzap_estilos e ON e.codigo = coalesce(l.estilo, pt.estilo)
+         LEFT JOIN public.bigzap_combinaciones cb ON cb.codigo = coalesce(l.combina, l.piecol, pt.combina, pt.piecol)
          LEFT JOIN LATERAL (
            SELECT pedido
-           FROM public.bigzap_lotes_pedidos lp
-           WHERE lp.programa = l.programa AND lp.lote = l.lote
-           ORDER BY lp.pedido, lp.renglon
+           FROM (
+             SELECT pedido, renglon FROM public.bigzap_lotes_pedidos
+             WHERE programa = l.programa AND lote = l.lote
+             UNION ALL
+             SELECT pedido, renglon FROM public.bigzap_pt_lotes_detalle
+             WHERE programa = pt.programa AND lote = pt.lote
+           ) details
+           ORDER BY pedido, renglon
            LIMIT 1
          ) lp ON true
          LEFT JOIN public.bigzap_pedidos pe ON pe.folio = lp.pedido
          WHERE c.event_local::date BETWEEN $1::date AND $2::date
-         GROUP BY c.programa, c.lote, lp.pedido, pe.pedido_cliente, c.area, c.event_local::date, extract(hour from c.event_local), c.meta_hora, e.nombre, l.estilo, cb.nombre, l.piecol, l.combina
+           AND (l.lote IS NOT NULL OR pt.lote IS NOT NULL)
          ORDER BY fecha, area, hora`,
         [fechaInicio, fechaFin, config.PLANT_TZ]
       ),
@@ -1099,8 +1110,9 @@ class PgErpService implements ErpService {
              ('estabilizacion', 4),
              ('aduana', 5),
              ('banda', 6),
-             ('embarque', 7),
-             ('facturacion', 8)
+             ('almacen_pt', 7),
+             ('embarque', 8),
+             ('facturacion', 9)
          ),
          last_scans as (
            select programa, lote, max(escaneado_at) as ultimo_escaneo
@@ -1120,7 +1132,7 @@ class PgErpService implements ErpService {
                when '20' then 'estabilizacion'
                when '25' then 'aduana'
                when '30' then 'banda'
-               when '35' then 'banda'
+               when '35' then 'almacen_pt'
                when '39' then 'banda'
                when '40' then 'embarque'
              end as stage_id,
@@ -1142,7 +1154,7 @@ class PgErpService implements ErpService {
          ),
          total as (
            -- "Pares en Proceso" de BigZap es la suma de Programación, Inyección,
-           -- Calidad, Aduana y Banda. No incluye Embarque ni Facturación.
+           -- Calidad, Aduana, Banda y Almacén PT. No incluye Embarque ni Facturación.
            select coalesce(sum(pares), 0)::numeric as total_pairs from active where stage_id <> 'embarque'
          )
          select
@@ -1247,7 +1259,7 @@ class PgErpService implements ErpService {
                  when '20' then 'estabilizacion'
                  when '25' then 'aduana'
                  when '30' then 'banda'
-                 when '35' then 'banda'
+                 when '35' then 'almacen_pt'
                  when '39' then 'banda'
                  when '40' then 'embarque'
                  when '50' then 'facturacion'
@@ -1480,7 +1492,7 @@ class PgErpService implements ErpService {
                when '20' then 'estabilizacion'
                when '25' then 'aduana'
                when '30' then 'banda'
-               when '35' then 'banda'
+               when '35' then 'almacen_pt'
                when '39' then 'banda'
                when '40' then 'embarque'
                when '50' then 'facturacion'

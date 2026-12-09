@@ -6,7 +6,7 @@ export type Role =
 
 // Single-tenant: la empresa real (BixApp/BigZap no tiene dimensión de tenant).
 export type TenantId = 'plasyect_matriz';
-export type StageId = 'alta_pedido' | 'almacen' | 'inyeccion' | 'estabilizacion' | 'aduana' | 'banda' | 'embarque' | 'facturacion';
+export type StageId = 'alta_pedido' | 'almacen' | 'inyeccion' | 'estabilizacion' | 'aduana' | 'banda' | 'almacen_pt' | 'embarque' | 'facturacion';
 
 export interface UserSession {
   username: string;

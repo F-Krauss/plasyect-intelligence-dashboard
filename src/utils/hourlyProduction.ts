@@ -21,7 +21,9 @@ export function summarizeHourlyProduction(rows: ReadonlyArray<HourlyProductionIn
   }
 
   const byHour = new Map<string, { hour: string; real: number; target: number }>();
+  let realWithTarget = 0;
   for (const segment of segments.values()) {
+    if (segment.target > 0) realWithTarget += segment.real;
     const hour = byHour.get(segment.hour);
     if (hour) {
       hour.real += segment.real;
@@ -43,6 +45,6 @@ export function summarizeHourlyProduction(rows: ReadonlyArray<HourlyProductionIn
     hourly,
     totalReal,
     totalTarget,
-    compliance: totalTarget > 0 ? Math.round(totalReal / totalTarget * 100) : 0
+    compliance: totalTarget > 0 ? Math.round(realWithTarget / totalTarget * 100) : 0
   };
 }

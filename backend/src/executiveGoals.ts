@@ -15,6 +15,7 @@ export const executiveGoalBodySchema = z.object({
     almacen: z.number().int().min(0).max(10000000).optional(),
     calidad: z.number().int().min(0).max(10000000).optional(),
     aduana: z.number().int().min(0).max(10000000).optional(),
+    almacen_pt: z.number().int().min(0).max(10000000).optional(),
     embarque: z.number().int().min(0).max(10000000).optional(),
     entregas: z.number().int().min(0).max(10000000).optional(),
     salidas_tercera: z.number().int().min(0).max(10000000).optional()

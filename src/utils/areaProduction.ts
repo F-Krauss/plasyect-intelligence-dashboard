@@ -3,13 +3,13 @@ import { dateInPlantTz } from './calendar';
 
 export const PRODUCTION_AREAS = {
   almacen: 'Almacén', inyeccion: 'Inyección', calidad: 'Calidad', aduana: 'Aduana',
-  banda: 'Banda', embarque: 'Embarque', entregas: 'Facturación / Entregas', salidas_tercera: 'Salidas de tercera'
+  banda: 'Banda', almacen_pt: 'Almacén PT', embarque: 'Embarque', entregas: 'Facturación / Entregas', salidas_tercera: 'Salidas de tercera'
 } satisfies Record<Exclude<ProductionAreaId, 'facturacion'>, string>;
 
-export function productionArea(value: string): ProductionAreaId | null {
-  const key = value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+export function productionArea(value: string): keyof typeof PRODUCTION_AREAS | null {
+  const key = value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase().replace(/\s+/g, '_');
   if (key === 'facturacion') return 'entregas';
-  return Object.hasOwn(PRODUCTION_AREAS, key) ? key as ProductionAreaId : null;
+  return Object.hasOwn(PRODUCTION_AREAS, key) ? key as keyof typeof PRODUCTION_AREAS : null;
 }
 
 const minutes = (value: string) => {

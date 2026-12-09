@@ -2,7 +2,7 @@ import { dateInPlantTz } from './calendar';
 
 export type ExecutiveArea = 'inyeccion' | 'banda';
 export interface ExecutiveDailyGoal {
-  areas?: Partial<Record<'almacen' | 'calidad' | 'aduana' | 'embarque' | 'entregas' | 'salidas_tercera', number>>;
+  areas?: Partial<Record<'almacen' | 'calidad' | 'aduana' | 'almacen_pt' | 'embarque' | 'entregas' | 'salidas_tercera', number>>;
   fecha: string;
   inyeccion: number;
   banda: number;

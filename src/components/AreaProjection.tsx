@@ -72,6 +72,8 @@ function ProjectionScreen({ area, onClose }: { area: Area; onClose: () => void }
   const schedule = areaDaySchedule(area, turns, now);
   const ready = authorized && !loading && !error && data?.meta.fechaInicio === today;
   const actual = ready ? producedToday(data.productionHourly, area, now) : 0;
+  const isFinishedGoodsArea = area === 'almacen_pt';
+  const pairsInStage = ready && isFinishedGoodsArea ? data.areaStock?.[0]?.pairs : undefined;
   const progress = areaProductionProgress(actual, ready ? goal : null, schedule.fraction);
   const syncTime = data?.meta.lastSync ? new Date(data.meta.lastSync) : null;
   const stale = !syncTime || !Number.isFinite(syncTime.getTime()) || now.getTime() - syncTime.getTime() > 10 * 60_000;
@@ -123,7 +125,14 @@ function ProjectionScreen({ area, onClose }: { area: Area; onClose: () => void }
           <div className="projection-bar-labels"><span>Producción {percent(progress.productionPercent)}</span><span>{progress.points === null ? 'Sin meta para comparar' : `${progress.points >= 0 ? '+' : ''}${number(progress.points)} puntos frente al avance del día`}</span></div>
         </div>
       </main>
-      <footer className="projection-footer"><div><strong>Cantidad de pares: {ready ? number(actual) : '—'}</strong><span>Producidos por escaneo hoy · {PRODUCTION_AREAS[area]}</span></div><div><span>Corte BigZap: {syncTime && Number.isFinite(syncTime.getTime()) ? timestamp.format(syncTime) : 'No disponible'}</span><small>Actualización cada minuto · Verde ≥100% del ritmo; amarillo ≥80%; rojo &lt;80%</small></div>
+      <footer className="projection-footer">
+        <div>
+          <strong>{isFinishedGoodsArea ? 'Pares dentro de la etapa' : 'Cantidad de pares'}: {isFinishedGoodsArea
+            ? (pairsInStage === undefined ? '—' : number(pairsInStage))
+            : (ready ? number(actual) : '—')}</strong>
+          <span>{isFinishedGoodsArea ? 'Existencias actuales en BigZap' : `Producidos por escaneo hoy · ${PRODUCTION_AREAS[area]}`}</span>
+        </div>
+        <div><span>Corte BigZap: {syncTime && Number.isFinite(syncTime.getTime()) ? timestamp.format(syncTime) : 'No disponible'}</span><small>Actualización cada minuto · Verde ≥100% del ritmo; amarillo ≥80%; rojo &lt;80%</small></div>
         {can('configuracion.manage_goals') && <button onClick={openEditor} disabled={!goals || loading || saving}>Editar meta de hoy</button>}
       </footer>
       {editing && <form className="projection-editor" onSubmit={save}><label>Meta de hoy · {PRODUCTION_AREAS[area]}<input autoFocus type="number" min="0" max="10000000" step="1" required value={draft} onChange={event => setDraft(event.target.value)} /></label><p>Se comparte con las metas diarias del portal.</p><button type="submit" disabled={saving || !ready}>{saving ? 'Guardando…' : 'Guardar meta'}</button><button type="button" onClick={() => setEditing(false)} disabled={saving}>Cancelar</button></form>}

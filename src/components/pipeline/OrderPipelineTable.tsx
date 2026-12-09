@@ -30,6 +30,7 @@ const stages = [
   { id: 'estabilizacion', label: 'Est.', color: 'text-purple-600' },
   { id: 'aduana', label: 'Adu.', color: 'text-rose-450' },
   { id: 'banda', label: 'Bnd.', color: 'text-indigo-400' },
+  { id: 'almacen_pt', label: 'Alm. PT', fullLabel: 'Almacén PT', color: 'text-sky-400' },
   { id: 'embarque', label: 'Emb.', color: 'text-emerald-400' },
   { id: 'facturacion', label: 'Fact.', color: 'text-teal-700' }
 ];
@@ -192,7 +193,7 @@ function OrderSheetGrid({ orders, selectedOrderId, onSelectOrder, exporting }: O
               </th>
               <th scope="col">Compra OC</th>
               {metrics.map(metric => <th key={metric.label} scope="col" className="text-right">{metric.label}</th>)}
-              {stages.map(stage => <th key={stage.id} scope="col" className={`text-center ${stage.color}`}>{stage.label}</th>)}
+              {stages.map(stage => <th key={stage.id} scope="col" aria-label={stage.fullLabel} title={stage.fullLabel} className={`text-center ${stage.color}`}>{stage.label}</th>)}
               <th scope="col">Estatus</th>
             </tr>
           </thead>

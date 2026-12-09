@@ -1,5 +1,5 @@
 import { AreaProjection } from '../components/AreaProjection';
-import { productionArea } from '../utils/areaProduction';
+import { productionArea, PRODUCTION_AREAS } from '../utils/areaProduction';
 import { AccessManagement } from '../auth/AccessManagement';
 import { dateInPlantTz, todayPlantDate, monthStart, monthEnd } from '../utils/calendar';
 import { summarizeHourlyProduction } from '../utils/hourlyProduction';
@@ -169,7 +169,7 @@ const isDeliveredBatch = (batch: Pick<Batch, 'etapaActual' | 'stage' | 'status' 
 
 const getCompletedPairsFromStages = (pairsByStage?: Record<string, number>, fallback?: number): number => {
   if (fallback !== undefined) return fallback;
-  const facturacionOrder = STAGES.find(stage => stage.id === 'facturacion')?.order ?? 8;
+  const facturacionOrder = STAGES.find(stage => stage.id === 'facturacion')?.order ?? 9;
   const hasStageData = Object.values(pairsByStage ?? {}).some(pairs => Number(pairs || 0) > 0);
   const completedPairs = Object.entries(pairsByStage ?? {}).reduce((sum, [stageId, pairs]) => {
     const stageOrder = STAGES.find(stage => stage.id === stageId)?.order;
@@ -180,7 +180,7 @@ const getCompletedPairsFromStages = (pairsByStage?: Record<string, number>, fall
 
 const getProducedPairsFromStages = (pairsByStage?: Record<string, number>, fallback?: number): number => {
   if (fallback !== undefined) return fallback;
-  const productionStartOrder = STAGES.find(stage => stage.id === 'embarque')?.order ?? 7;
+  const productionStartOrder = STAGES.find(stage => stage.id === 'embarque')?.order ?? 8;
   const hasStageData = Object.values(pairsByStage ?? {}).some(pairs => Number(pairs || 0) > 0);
   const producedPairs = Object.entries(pairsByStage ?? {}).reduce((sum, [stageId, pairs]) => {
     const stageOrder = STAGES.find(stage => stage.id === stageId)?.order;
@@ -252,7 +252,9 @@ const nonZeroPercent = (value: number): string =>
   value > 0 ? `${value}%` : '--';
 
 /** Mapea el nombre de área del backend (INYECCION, BANDA, CALIDAD...) a la clave interna. */
-const erpAreaKey = (area: string | undefined): string => {
+const erpAreaKey = (area: string | undefined): keyof typeof PRODUCTION_AREAS => {
+  const key = productionArea(area ?? '');
+  if (key) return key;
   const upper = (area ?? '').toUpperCase();
   if (upper.includes('ALMAC')) return 'almacen';
   if (upper.includes('INYE')) return 'inyeccion';
@@ -575,6 +577,9 @@ export const DashboardEjecutivoView: React.FC = () => {
     return true;
   });
   const scannedProdHora = filteredProdHora;
+  const finishedGoodsProduction = filteredProdHora
+    .filter(row => row.area === 'ALMACEN_PT')
+    .reduce((sum, row) => sum + row.produccionReal, 0);
   const finishedModels = (erpData?.models ?? []).filter(row =>
     (selectedModel === 'TODOS' || row.modeloName === selectedModel)
     && (selectedClient === 'TODOS' || row.cliente === selectedClient));
@@ -1133,7 +1138,7 @@ export const DashboardEjecutivoView: React.FC = () => {
 
             {/* Stage Cards Layout */}
             <div className="flex gap-3 overflow-x-auto pb-2">
-              {pipelineStages.map((st, sidx) => {
+              {pipelineStages.map(st => {
                 const isCritical = st.saturation === 'CRITICO';
                 const isSaturated = st.saturation === 'SATURADO';
                 return (
@@ -1156,7 +1161,7 @@ export const DashboardEjecutivoView: React.FC = () => {
                           isSaturated ? 'bg-amber-400' : 'bg-emerald-500'
                         }`} title={st.saturation} />
                       </div>
-                      <span className="text-[8px] font-mono text-slate-550 block uppercase mt-0.5">Etapa {sidx + 1}</span>
+                      <span className="text-[8px] font-mono text-slate-550 block uppercase mt-0.5">{st.id === 'almacen_pt' ? 'Depto. 35' : `Etapa ${st.order}`}</span>
                     </div>
 
                     {/* Metrics in stage */}
@@ -1166,9 +1171,15 @@ export const DashboardEjecutivoView: React.FC = () => {
                         <span className="font-bold text-slate-200">{st.lotCount}</span>
                       </div>
                       <div className="flex justify-between text-[11px] font-mono">
-                        <span className="text-slate-500">Pares:</span>
+                        <span className="text-slate-500">Pares en etapa:</span>
                         <span className="font-bold text-slate-200">{st.paresCount.toLocaleString()}</span>
                       </div>
+                      {st.id === 'almacen_pt' && (
+                        <div className="flex justify-between gap-2 text-[11px] font-mono">
+                          <span className="text-slate-500">Pares producidos:</span>
+                          <span className="font-bold text-sky-400">{erpLoading || erpLoadError || !erpData ? '—' : finishedGoodsProduction.toLocaleString('es-MX')}</span>
+                        </div>
+                      )}
                       <div className="flex justify-between text-[11px] font-mono">
                         <span className="text-slate-500">Prom:</span>
                         <span className="font-bold text-indigo-400">{st.avgMins} min</span>
@@ -1748,6 +1759,7 @@ export const PipelineLoteView: React.FC = () => {
       case 'inyeccion': return 30;
       case 'aduana': return 60;
       case 'banda': return 80;
+      case 'almacen_pt': return 85;
       case 'embarque': return 90;
       case 'facturacion': return 100;
       default: return 0;
@@ -1954,7 +1966,7 @@ export const PipelineLoteView: React.FC = () => {
   });
 
   // KPI Calculations responsive to filters
-  const floorBatches = filteredBatches.filter(b => ['alta_pedido','almacen','inyeccion','estabilizacion','aduana','banda'].includes(getBatchStageId(b)));
+  const floorBatches = filteredBatches.filter(b => ['alta_pedido','almacen','inyeccion','estabilizacion','aduana','banda','almacen_pt'].includes(getBatchStageId(b)));
   const lotesActivos = floorBatches.length;
   const paresActivos = floorBatches.reduce((acc, b) => acc + getBatchPairs(b), 0);
   const lotesVencidos = filteredBatches.filter(b => {
@@ -2380,6 +2392,7 @@ export const PipelineLoteView: React.FC = () => {
                           stage.id === 'inyeccion' ? 'bg-amber-500' :
                           stage.id === 'aduana' ? 'bg-rose-500' :
                           stage.id === 'banda' ? 'bg-indigo-500' :
+                          stage.id === 'almacen_pt' ? stage.color :
                           stage.id === 'facturacion' ? 'bg-teal-500' : 'bg-emerald-500'
                         }`}></span>
                         <h4 className="text-xs font-bold font-mono text-slate-200 uppercase tracking-wider truncate max-w-[170px]">
@@ -3484,6 +3497,7 @@ export const PipelinePedidoView: React.FC = () => {
     'estabilizacion': 57,
     'aduana': 71,
     'banda': 86,
+    'almacen_pt': 87,
     'embarque': 88,
     'facturacion': 100
   };
@@ -3495,6 +3509,7 @@ export const PipelinePedidoView: React.FC = () => {
     'estabilizacion': 'Estabilización',
     'aduana': 'Aduana',
     'banda': 'Banda',
+    'almacen_pt': 'Almacén PT',
     'embarque': 'Embarque',
     'facturacion': 'Facturación'
   };
@@ -3506,6 +3521,7 @@ export const PipelinePedidoView: React.FC = () => {
     'estabilizacion': '#a855f7',
     'aduana': '#f43f5e',
     'banda': '#6366f1',
+    'almacen_pt': '#0ea5e9',
     'embarque': '#10b981',
     'facturacion': '#14b8a6'
   };
@@ -3526,16 +3542,7 @@ export const PipelinePedidoView: React.FC = () => {
     const totalPares = committedBatchPairs || o.totalPares || o.quantity || 0;
 
     // Pairs per stage list initialization
-    const pairsByStage: Record<string, number> = {
-      'alta_pedido': 0,
-      'almacen': 0,
-      'inyeccion': 0,
-      'estabilizacion': 0,
-      'aduana': 0,
-      'banda': 0,
-      'embarque': 0,
-      'facturacion': 0
-    };
+    const pairsByStage = Object.fromEntries(STAGES.map(stage => [stage.id, 0]));
 
     let weightedSum = 0;
     let totalTimeMin = 0;
@@ -3786,6 +3793,7 @@ export const PipelinePedidoView: React.FC = () => {
     'Estabilización': o.pairsByStage['estabilizacion'] || 0,
     'Aduana': o.pairsByStage['aduana'] || 0,
     'Banda': o.pairsByStage['banda'] || 0,
+    'Almacén PT': o.pairsByStage['almacen_pt'] || 0,
     'Entrega': o.pairsByStage['embarque'] || 0,
     'Facturación': o.pairsByStage['facturacion'] || 0,
   }));
@@ -4199,6 +4207,7 @@ export const PipelinePedidoView: React.FC = () => {
                   <RechartsBar dataKey="Estabilización" stackId="a" fill="#a855f7" />
                   <RechartsBar dataKey="Aduana" stackId="a" fill="#f43f5e" />
                   <RechartsBar dataKey="Banda" stackId="a" fill="#6366f1" />
+                  <RechartsBar dataKey="Almacén PT" stackId="a" fill={STAGE_CHART_COLORS.almacen_pt} />
                   <RechartsBar dataKey="Entrega" stackId="a" fill="#10b981" />
                   <RechartsBar dataKey="Facturación" stackId="a" fill="#14b8a6" />
                 </RechartsBarChart>
@@ -4459,7 +4468,7 @@ interface HourlyProductionLog {
   fecha: string;        // YYYY-MM-DD
   hora: string;         // HH:00
   turno: 'MAÑANA' | 'TARDE' | 'NOCHE';
-  area: 'almacen' | 'inyeccion' | 'calidad' | 'aduana' | 'banda' | 'embarque' | 'entregas' | 'salidas_tercera';
+  area: keyof typeof PRODUCTION_AREAS;
   tarjetaViajera: string;
   pedido?: string;
   lote?: string;
@@ -4568,16 +4577,7 @@ export const ProduccionAreaView: React.FC = () => {
   const [formBanda, setFormBanda] = useState('');
 
   // Area mapped label names
-  const AREA_NAMES: Record<string, string> = {
-    'almacen': 'Almacén',
-    'inyeccion': 'Inyección',
-    'calidad': 'Calidad',
-    'aduana': 'Aduana',
-    'banda': 'Banda',
-    'embarque': 'Embarque',
-    'entregas': 'Entregas',
-    'salidas_tercera': 'Salidas de tercera'
-  };
+  const AREA_NAMES = { ...PRODUCTION_AREAS, entregas: 'Entregas' };
 
   const AREA_COLORS: Record<string, string> = {
     'almacen': '#64748b',
@@ -4585,22 +4585,10 @@ export const ProduccionAreaView: React.FC = () => {
     'calidad': '#a855f7',
     'aduana': '#f43f5e',
     'banda': '#6366f1',
+    'almacen_pt': '#0ea5e9',
     'embarque': '#10b981',
     'entregas': '#14b8a6',
     'salidas_tercera': '#f97316'
-  };
-
-  const areaKeyFromErp = (area: string): HourlyProductionLog['area'] => {
-    const upper = area.toUpperCase();
-    if (upper.includes('ALMAC')) return 'almacen';
-    if (upper.includes('INYE')) return 'inyeccion';
-    if (upper.includes('CALIDAD')) return 'calidad';
-  if (upper.includes('ADUANA')) return 'aduana';
-    if (upper.includes('BANDA')) return 'banda';
-    if (upper.includes('EMBAR')) return 'embarque';
-    if (upper.includes('FACT') || upper.includes('ENTREGA')) return 'entregas';
-    if (upper.includes('TERCERA')) return 'salidas_tercera';
-    return 'inyeccion';
   };
 
   const turnoFromErp = (turno: string): HourlyProductionLog['turno'] => {
@@ -4611,7 +4599,7 @@ export const ProduccionAreaView: React.FC = () => {
 
   const qualityByProductionKey = new Map<string, { reprocesos: number; segundas: number }>();
   for (const q of operationalData?.quality ?? []) {
-    const key = `${q.fecha}|${q.lote}|${areaKeyFromErp(q.area)}`;
+    const key = `${q.fecha}|${q.lote}|${erpAreaKey(q.area)}`;
     const current = qualityByProductionKey.get(key) ?? { reprocesos: 0, segundas: 0 };
     current.reprocesos += q.reproceso;
     current.segundas += q.segundas;
@@ -4619,7 +4607,7 @@ export const ProduccionAreaView: React.FC = () => {
   }
 
   const fdbProductionLogs: HourlyProductionLog[] = (operationalData?.productionHourly ?? []).map((row, index) => {
-    const area = areaKeyFromErp(row.area);
+    const area = erpAreaKey(row.area);
     const lote = row.lote || row.tarjetaViajera || 'S/Lote';
     const q = qualityByProductionKey.get(`${row.fecha}|${lote}|${area}`) ?? { reprocesos: 0, segundas: 0 };
     return {
@@ -4745,6 +4733,7 @@ export const ProduccionAreaView: React.FC = () => {
   const productionSummary = summarizeHourlyProduction(configuredFilteredLogs);
   const totalRealProduction = productionSummary.totalReal;
   const totalTargetProduction = productionSummary.totalTarget;
+  const hasHourlyTargets = totalTargetProduction > 0;
   const metaCompliance = productionSummary.compliance;
   
   // Production average per hour
@@ -4854,21 +4843,12 @@ export const ProduccionAreaView: React.FC = () => {
   }));
 
   // 3. Producción por Área
-  const prodByAreaChartData = Object.entries(AREA_NAMES).map(([key, value]) => {
-    const areaLogs = groupedHourlyLogs.filter(l => l.area === key);
-    const realSum = areaLogs.reduce((sum, l) => sum + l.produccionReal, 0);
-    return { name: value, 'Pares': realSum };
-  });
-
-  // 4. Producción por Responsable
-  const repsMap: Record<string, number> = {};
-  groupedHourlyLogs.forEach(l => {
-    repsMap[l.responsable] = (repsMap[l.responsable] || 0) + l.produccionReal;
-  });
-  const prodByRepChartData = Object.entries(repsMap).map(([name, val]) => ({
-    name: name.split(' ')[0], // short name
-    'Pares': val
-  })).sort((a, b) => b['Pares'] - a['Pares']).slice(0, 5);
+  const prodByAreaChartData = Object.entries(AREA_NAMES)
+    .filter(([area]) => activeArea === 'TODAS' || activeArea === area)
+    .map(([area, name]) => ({
+      area, name,
+      Pares: groupedHourlyLogs.filter(log => log.area === area).reduce((sum, log) => sum + log.produccionReal, 0)
+    }));
 
   // 5. Producción por Modelo
   const modelsMap: Record<string, number> = {};
@@ -4880,11 +4860,10 @@ export const ProduccionAreaView: React.FC = () => {
     'Pares': val
   })).sort((a, b) => b['Pares'] - a['Pares']).slice(0, 5);
 
-  // 6. Eficiencia por Turno
-  const efficiencyByShiftChartData = ['MAÑANA', 'TARDE', 'NOCHE'].map(shiftName => ({
-    shift: shiftName,
-    'Eficiencia %': summarizeHourlyProduction(configuredFilteredLogs.filter(log => log.turno === shiftName)).compliance
-  }));
+  const productionByShiftChartData = ['MAÑANA', 'TARDE', 'NOCHE'].map(shift => {
+    const summary = summarizeHourlyProduction(configuredFilteredLogs.filter(log => log.turno === shift));
+    return { shift, Pares: summary.totalReal, 'Eficiencia %': summary.totalTarget > 0 ? summary.compliance : null };
+  });
 
   return (
     <div className="space-y-6">
@@ -4972,6 +4951,7 @@ export const ProduccionAreaView: React.FC = () => {
         <div className="flex flex-wrap bg-slate-950/40 p-1 border border-slate-900 rounded-xl gap-1">
           <button
             onClick={() => setActiveArea('TODAS')}
+            aria-pressed={activeArea === 'TODAS'}
             className={`flex-1 min-w-[100px] text-center py-2.5 px-3 rounded-lg text-xs font-bold font-sans uppercase tracking-tight transition cursor-pointer ${
               activeArea === 'TODAS'
                 ? 'bg-slate-850 text-slate-200 ring-1 ring-slate-700 shadow-md font-extrabold'
@@ -4986,7 +4966,8 @@ export const ProduccionAreaView: React.FC = () => {
             return (
               <button
                 key={key}
-                onClick={() => setActiveArea(key as any)}
+                onClick={() => setActiveArea(key as keyof typeof AREA_NAMES)}
+                aria-pressed={isSelected}
                 className={`flex-1 min-w-[110px] text-center py-2.5 px-3 rounded-lg text-xs font-bold font-sans uppercase tracking-tight transition flex items-center justify-center gap-1.5 cursor-pointer ${
                   isSelected
                     ? 'bg-slate-800 text-slate-200 ring-1 ring-slate-700 shadow-md font-black'
@@ -5108,8 +5089,9 @@ export const ProduccionAreaView: React.FC = () => {
       </CompactFilterPanel>
 
       <p className="text-xs text-slate-400">
-        La producción se contabiliza cuando el lote sale del área hacia la siguiente etapa.
-        Las entradas al área no cuentan como producción terminada.
+        {activeArea === 'banda' ? 'Se cuentan los pares enviados de Banda a Almacén PT o a Embarque.'
+          : activeArea === 'almacen_pt' ? 'Se cuentan los pares enviados de Almacén PT a Embarque.'
+          : 'Se cuentan los pares que salen del área hacia la siguiente etapa.'}
       </p>
 
       {backendEnabled && operationalError ? (
@@ -5130,7 +5112,7 @@ export const ProduccionAreaView: React.FC = () => {
       <div className="space-y-6">
       <section aria-label="Existencias actuales por área" className="rounded-xl border border-slate-800 bg-slate-950 p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div><h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Cantidad de pares</h2><p className="mt-1 text-xs text-slate-500">Actualmente en {activeArea === 'TODAS' ? 'las áreas productivas' : AREA_NAMES[activeArea]} · Independiente de los filtros de producción</p></div>
+          <div><h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Pares dentro de la etapa</h2><p className="mt-1 text-xs text-slate-500">Actualmente en {activeArea === 'TODAS' ? 'las áreas productivas' : AREA_NAMES[activeArea]} · Independiente de los filtros de producción</p></div>
           <strong className="font-mono text-3xl text-cyan-400">{currentPairs === null ? '—' : currentPairs.toLocaleString('es-MX')}</strong>
         </div>
         <p className="mt-2 text-[11px] text-slate-500">Corte BigZap: {operationalData?.meta.lastSync ? new Date(operationalData.meta.lastSync).toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }) : 'No disponible'} · Tarjetas actuales sin canceladas</p>
@@ -5145,7 +5127,7 @@ export const ProduccionAreaView: React.FC = () => {
         
         <div className="p-3 bg-slate-950 border border-slate-905 border-slate-900 rounded-lg space-y-1 shadow-lg">
           <span className="text-[10px] font-mono font-bold text-slate-500 uppercase block tracking-wider leading-none">
-            {activeArea === 'TODAS' ? 'Movimientos entre áreas' : 'Producción del área'}
+            {activeArea === 'TODAS' ? 'Movimientos entre áreas' : 'Pares producidos'}
           </span>
           <div className="text-lg font-bold font-mono text-cyan-400">
             {totalRealProduction.toLocaleString()}
@@ -5158,7 +5140,7 @@ export const ProduccionAreaView: React.FC = () => {
             Meta Acumulada
           </span>
           <div className="text-lg font-bold font-mono text-slate-350">
-            {totalTargetProduction.toLocaleString()}
+            {hasHourlyTargets ? totalTargetProduction.toLocaleString() : '—'}
           </div>
           <span className="text-[9px] font-mono text-slate-550 block">Una meta por área y hora con registros</span>
         </div>
@@ -5168,9 +5150,9 @@ export const ProduccionAreaView: React.FC = () => {
             % Cumplimiento
           </span>
           <div className={`text-lg font-bold font-mono ${metaCompliance >= 95 ? 'text-green-400' : 'text-amber-500'}`}>
-            {metaCompliance}%
+            {hasHourlyTargets ? `${metaCompliance}%` : '—'}
           </div>
-          <span className="text-[9px] font-mono text-slate-550 block">Alcance de meta</span>
+          <span className="text-[9px] font-mono text-slate-550 block">{hasHourlyTargets ? 'Alcance de meta' : 'Sin meta horaria'}</span>
         </div>
 
         <div className="p-3 bg-slate-950 border border-slate-900 rounded-lg space-y-1 shadow-lg">
@@ -5208,7 +5190,7 @@ export const ProduccionAreaView: React.FC = () => {
             OEE Promedio
           </span>
           <div className={`text-lg font-bold font-mono ${avgEfficiency >= 95 ? 'text-green-400' : avgEfficiency >= 80 ? 'text-amber-500' : 'text-rose-450'}`}>
-            {avgEfficiency}%
+            {hasHourlyTargets ? `${avgEfficiency}%` : '—'}
           </div>
           <span className="text-[9px] font-mono text-slate-550 block">Promedio de OEE</span>
         </div>
@@ -5241,10 +5223,10 @@ export const ProduccionAreaView: React.FC = () => {
         {/* Gráfica 1: Producción por Hora */}
         <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl">
           <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
-            📊 Salidas registradas vs Meta por Hora
+            {hasHourlyTargets ? 'Salidas registradas y meta por hora' : 'Pares producidos por hora'}
           </h3>
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-none">
-            Eficiencia instantánea del calzado comparada con la capacidad nominal.
+            Pares que salieron del área en cada hora.
           </p>
           <div className="h-[260px] overflow-x-auto">
             {prodHourChartData.length === 0 ? (
@@ -5259,7 +5241,7 @@ export const ProduccionAreaView: React.FC = () => {
                   <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
                   <RechartsLegend wrapperStyle={{ fontSize: '8px', paddingTop: '5px' }} />
                   <RechartsBar dataKey="Producción" fill="#a855f7" name="Real" />
-                  <RechartsBar dataKey="Meta" fill="#3b82f6" name="Meta Target" />
+                  {hasHourlyTargets && <RechartsBar dataKey="Meta" fill="#3b82f6" name="Meta" />}
                 </RechartsBarChart>
               </RechartsResponsiveContainer>
               </div>
@@ -5270,10 +5252,10 @@ export const ProduccionAreaView: React.FC = () => {
         {/* Gráfica 2: Meta vs Real Acumulado */}
         <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl">
           <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
-            📈 Tendencia Acumulada vs Meta
+            {hasHourlyTargets ? 'Producción acumulada y meta' : 'Producción acumulada'}
           </h3>
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-none">
-            Análisis de las pendientes de manufactura y desfases en volumen.
+            Pares acumulados durante el período seleccionado.
           </p>
           <div className="h-[260px] overflow-x-auto">
             {prodAccumulatedChartData.length === 0 ? (
@@ -5288,7 +5270,7 @@ export const ProduccionAreaView: React.FC = () => {
                   <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
                   <RechartsLegend wrapperStyle={{ fontSize: '8px', paddingTop: '5px' }} />
                   <RechartsLine type="monotone" dataKey="Real Acumulado" stroke="#10b981" strokeWidth={3} dot={{ r: 2 }} />
-                  <RechartsLine type="monotone" dataKey="Meta Acumulada" stroke="#f59e0b" strokeWidth={2} strokeDasharray="4 4" dot={{ r: 1 }} />
+                  {hasHourlyTargets && <RechartsLine type="monotone" dataKey="Meta Acumulada" stroke="#f59e0b" strokeWidth={2} strokeDasharray="4 4" dot={{ r: 1 }} />}
                 </RechartsLineChart>
               </RechartsResponsiveContainer>
               </div>
@@ -5313,13 +5295,9 @@ export const ProduccionAreaView: React.FC = () => {
                 <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
                 <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
                 <RechartsBar dataKey="Pares" fill="#e11d48">
-                  {prodByAreaChartData.map((entry, index) => {
-                    // Match area keys
-                    const keys = Object.keys(AREA_NAMES);
-                    const specificKey = keys[index] || 'almacen';
-                    const color = AREA_COLORS[specificKey] || '#e11d48';
-                    return <RechartsCell key={`cell-${entry.name}`} fill={color} />;
-                  })}
+                  {prodByAreaChartData.map(entry => (
+                    <RechartsCell key={entry.area} fill={AREA_COLORS[entry.area]} />
+                  ))}
                 </RechartsBar>
               </RechartsBarChart>
             </RechartsResponsiveContainer>
@@ -5357,7 +5335,7 @@ export const ProduccionAreaView: React.FC = () => {
         {/* Gráfica 6: Eficiencia por Turno */}
         <div className="bg-slate-950 border border-slate-900 rounded-lg p-3 shadow-xl">
           <h3 className="text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-2">
-            🔄 Eficiencia OEE Promedio por Turno
+            {hasHourlyTargets ? 'Eficiencia OEE por turno' : 'Pares producidos por turno'}
           </h3>
           <p className="text-[10px] text-slate-500 mb-4 font-sans leading-none">
             Análisis de rendimiento entre Mañana, Tarde y Noche.
@@ -5365,13 +5343,13 @@ export const ProduccionAreaView: React.FC = () => {
           <div className="h-[260px] overflow-x-auto">
             <div className="w-full min-w-[360px] h-full">
             <RechartsResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
-              <RechartsBarChart data={efficiencyByShiftChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
+              <RechartsBarChart data={productionByShiftChartData} margin={{ top: 5, right: 5, left: -25, bottom: 5 }}>
                 <RechartsCartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <RechartsXAxis dataKey="shift" stroke="#64748b" style={{ fontSize: '8px' }} />
-                <RechartsYAxis domain={[0, 100]} stroke="#64748b" style={{ fontSize: '8px' }} />
+                <RechartsYAxis stroke="#64748b" style={{ fontSize: '8px' }} />
                 <RechartsTooltip contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '10px', color: '#0f172a' }} />
-                <RechartsBar dataKey="Eficiencia %" fill="#06b6d4" radius={[4, 4, 0, 0]}>
-                  {efficiencyByShiftChartData.map((entry, index) => {
+                <RechartsBar dataKey={hasHourlyTargets ? 'Eficiencia %' : 'Pares'} fill="#06b6d4" radius={[4, 4, 0, 0]}>
+                  {productionByShiftChartData.map((entry, index) => {
                     const colorsList = ['#38bdf8', '#818cf8', '#c084fc'];
                     return <RechartsCell key={`cell-${entry.shift}`} fill={colorsList[index % colorsList.length]} />;
                   })}
@@ -5431,13 +5409,17 @@ export const ProduccionAreaView: React.FC = () => {
                 </tr>
               ) : (
                 pageRows.map((log) => {
+                  const hasGoal = log.metaHora > 0;
                   const diff = log.produccionReal - log.metaHora;
-                  const eff = log.metaHora > 0 ? Math.round((log.produccionReal / log.metaHora) * 100) : 0;
+                  const eff = hasGoal ? Math.round((log.produccionReal / log.metaHora) * 100) : 0;
                   
                   // Estatus styling based on strict rule
                   let statusColor = "bg-emerald-950/40 text-emerald-400 border border-emerald-800/40";
                   let statusTitle = "🟢 Óptimo (>=95%)";
-                  if (eff < 80) {
+                  if (!hasGoal) {
+                    statusColor = 'bg-slate-900 text-slate-400';
+                    statusTitle = 'Sin meta';
+                  } else if (eff < 80) {
                     statusColor = "bg-rose-950/40 text-rose-400 border border-rose-800/40";
                     statusTitle = "🔴 Crítico (<80%)";
                   } else if (eff <= 94) {
@@ -5461,13 +5443,13 @@ export const ProduccionAreaView: React.FC = () => {
                       <td className="py-3 px-3 text-slate-350 font-sans">{log.responsable}</td>
                       <td className="py-3 px-3 font-semibold text-slate-100 uppercase">{log.modeloName}</td>
                       <td className="py-3 px-3 text-slate-400 font-sans">{log.color}</td>
-                      <td className="py-3 px-3 text-right font-medium text-slate-400">{log.metaHora.toLocaleString()}</td>
+                      <td className="py-3 px-3 text-right font-medium text-slate-400">{hasGoal ? log.metaHora.toLocaleString() : '—'}</td>
                       <td className="py-3 px-3 text-right font-bold text-slate-100">{log.produccionReal.toLocaleString()}</td>
                       <td className={`py-3 px-3 text-right font-bold ${diff >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                        {diff >= 0 ? `+${diff}` : diff}
+                        {hasGoal ? (diff >= 0 ? `+${diff}` : diff) : '—'}
                       </td>
                       <td className="py-3 px-3 text-center">
-                        <div className="flex items-center justify-center gap-2">
+                        {hasGoal ? <div className="flex items-center justify-center gap-2">
                           <span className="font-bold">{eff}%</span>
                           <div className="w-10 bg-slate-900 h-1.5 rounded overflow-hidden">
                             <div 
@@ -5475,7 +5457,7 @@ export const ProduccionAreaView: React.FC = () => {
                               style={{ width: `${Math.min(100, eff)}%` }}
                             ></div>
                           </div>
-                        </div>
+                        </div> : '—'}
                       </td>
                       <td className="py-3 px-3">
                         <span className={`px-2 py-0.5 rounded-md text-[9px] font-bold ${statusColor}`}>
@@ -6333,6 +6315,7 @@ export const ModelosProductosView: React.FC = () => {
               <option value="Estabilización">🧪 Estabilización</option>
               <option value="Aduana">🛂 Aduana</option>
               <option value="Banda">〰️ Banda</option>
+              <option value="Almacén PT">Almacén PT</option>
               <option value="Embarque">📦 Embarque</option>
             </select>
           </div>
@@ -12869,6 +12852,7 @@ export const ConfiguracionView: React.FC = () => {
     { id: 'inyeccion', label: 'Inyección' },
     { id: 'aduana', label: 'Aduana' },
     { id: 'banda', label: 'Banda' },
+    { id: 'almacen_pt', label: 'Almacén PT' },
     { id: 'embarque', label: 'Embarque' },
     { id: 'entregas', label: 'Entregas' },
     { id: 'salidas_tercera', label: 'Salidas de tercera' }

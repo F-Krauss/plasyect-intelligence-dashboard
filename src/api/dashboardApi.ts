@@ -84,7 +84,7 @@ export interface ModelPerformanceRow {
   entregasCumplidas: number;
   entregasTotal: number;
   entregaCumplida: boolean;
-  etapaActiva: 'Inyección' | 'Estabilización' | 'Aduana' | 'Banda' | 'Embarque' | 'Facturación' | 'Almacén';
+  etapaActiva: 'Inyección' | 'Estabilización' | 'Aduana' | 'Banda' | 'Almacén PT' | 'Embarque' | 'Facturación' | 'Almacén';
   estatus: 'Active' | 'Warning' | 'Critical';
 }
 

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { ErpService } from './erp.js';
 import type { PermissionKey } from './access-policy.js';
 
-export const PROJECTION_AREAS = ['almacen', 'inyeccion', 'calidad', 'aduana', 'banda', 'embarque', 'entregas', 'salidas_tercera'] as const;
+export const PROJECTION_AREAS = ['almacen', 'inyeccion', 'calidad', 'aduana', 'banda', 'almacen_pt', 'embarque', 'entregas', 'salidas_tercera'] as const;
 export function allowedProjectionAreas(permissions: readonly PermissionKey[]) {
   return PROJECTION_AREAS.filter(area => permissions.includes(`produccion_area.project_${area}`));
 }
