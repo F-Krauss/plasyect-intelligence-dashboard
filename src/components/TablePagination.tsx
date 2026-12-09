@@ -47,7 +47,13 @@ export function useTablePagination<T>(data: T[], resetKey?: string, pageSize = T
   return { page, setPage, rows: data.slice((page - 1) * pageSize, page * pageSize) };
 }
 
-export function PaginatedTable<T>({ data, children, resetKey, pageSize = TABLE_PAGE_SIZE }: { data: T[]; children: (rows: NoInfer<T>[]) => React.ReactNode; resetKey?: string; pageSize?: number }) {
+export function PaginatedTable<T>({ data, children, resetKey, pageSize = TABLE_PAGE_SIZE, horizontalScroll = true }: {
+  data: T[];
+  children: (rows: NoInfer<T>[], exporting: boolean) => React.ReactNode;
+  resetKey?: string;
+  pageSize?: number;
+  horizontalScroll?: boolean;
+}) {
   const { page, setPage, rows } = useTablePagination(data, resetKey, pageSize);
   const [exporting, setExporting] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -59,10 +65,11 @@ export function PaginatedTable<T>({ data, children, resetKey, pageSize = TABLE_P
     root?.addEventListener('table-export', prepareExport);
     return () => root?.removeEventListener('table-export', prepareExport);
   }, []);
+  const content = children(exporting ? data : rows, exporting);
   return (
     <div ref={rootRef} data-paginated-table className="min-w-0 w-full">
       <TablePagination total={data.length} page={page} onPageChange={setPage} position="superior" pageSize={pageSize} />
-      <div className="overflow-x-auto w-full">{children(exporting ? data : rows)}</div>
+      {horizontalScroll ? <div className="overflow-x-auto w-full">{content}</div> : content}
       <TablePagination total={data.length} page={page} onPageChange={setPage} position="inferior" pageSize={pageSize} />
     </div>
   );

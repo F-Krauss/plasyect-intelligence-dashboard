@@ -33,6 +33,10 @@ export const dateRangeQuerySchema = z.object({
   fechaFin: z.string().regex(ISO_DATE, 'Fecha ISO requerida (YYYY-MM-DD)')
 });
 
+export const erpOperationalQuerySchema = dateRangeQuerySchema.extend({
+  includeOrderModels: z.literal('1').optional()
+});
+
 export const movimientosQuerySchema = dateRangeQuerySchema.extend({
   limit: z.coerce.number().int().min(1).max(500).default(50)
 });

@@ -29,10 +29,12 @@ import { PaginatedTable } from '../components/TablePagination';
 import { DataTable } from '../components/DataTable';
 import { PaginatedStageCards, LOTE_PAGE_SIZE } from '../components/pipeline/PaginatedStageCards';
 import { PipelineColumn } from '../components/pipeline/PipelineColumn';
+import { OrderPipelineTable } from '../components/pipeline/OrderPipelineTable';
 import { OCRValidation } from '../components/ocr/OCRValidation';
 import { STAGES } from '../data/appConfig';
 import { loteDisplay, batchLoteDisplay } from '../utils/lote';
-import { backendEnabled, dashboardApi, type DailyProductionRow, type EjecutivoData, type ErpOperationalResponse, type ModelPerformanceRow, type MovimientoRow } from '../api/dashboardApi';
+import { dateOnlyTime, getOrderProgressScheduleMetrics } from '../utils/orderPipeline';
+import { backendEnabled, dashboardApi, type DailyProductionRow, type EjecutivoData, type ErpOperationalResponse, type ModelPerformanceRow, type MovimientoRow, type OrderPipelineModel } from '../api/dashboardApi';
 import { AppUser, Batch, PermissionKey, ProductionAreaId, Role, StageId } from '../types';
 import { 
   DollarSign, 
@@ -185,12 +187,6 @@ const getProducedPairsFromStages = (pairsByStage?: Record<string, number>, fallb
     return stageOrder !== undefined && stageOrder >= productionStartOrder ? sum + Number(pairs || 0) : sum;
   }, 0);
   return producedPairs;
-};
-
-const dateOnlyTime = (value?: string | null): number | null => {
-  if (!value) return null;
-  const date = new Date(`${String(value).slice(0, 10)}T12:00:00Z`);
-  return Number.isNaN(date.getTime()) ? null : date.getTime();
 };
 
 const MonthInput: React.FC<{ value: string; onChange: (value: string) => void; end?: boolean; className?: string }> = ({ value, onChange, end, className }) => (
@@ -3468,7 +3464,7 @@ export const PipelinePedidoView: React.FC = () => {
     const today = todayPlantDate();
     setOperationalLoading(true);
     setOperationalError(null);
-    dashboardApi.erpOperativo(today, today)
+    dashboardApi.erpOperativo(today, today, { includeOrderModels: true })
       .then(data => { if (!cancelled) setOperationalData(data); })
       .catch(err => {
         if (!cancelled) {
@@ -3619,7 +3615,11 @@ export const PipelinePedidoView: React.FC = () => {
       inProcessPairs: Math.max(0, totalPares - completedPairs)
     };
   });
-  const erpOrdersWithMetrics = (operationalData?.orderPipeline ?? []).map<(typeof fallbackOrdersWithMetrics)[number] & { modelo: string }>(o => {
+  const erpOrdersWithMetrics = (operationalData?.orderPipeline ?? []).map<(typeof fallbackOrdersWithMetrics)[number] & {
+    cliente: string;
+    modelo: string;
+    modelBreakdown?: OrderPipelineModel[];
+  }>(o => {
     const producedPairs = getProducedPairsFromStages(o.pairsByStage, o.producedPairs ?? o.shippedPairs ?? 0);
     const shippedPairs = getCompletedPairsFromStages(o.pairsByStage, o.shippedPairs ?? 0);
     const progress = o.totalPares > 0 ? Math.min(100, Math.round((producedPairs / o.totalPares) * 100)) : 0;
@@ -3657,6 +3657,7 @@ export const PipelinePedidoView: React.FC = () => {
       dominantStage: o.dominantStage,
       risk: mapDeliveryRiskToSignal(o.risk),
       pairsByStage: o.pairsByStage,
+      modelBreakdown: o.modelBreakdown,
       batchesCount: o.batchesCount,
       shippedPairs,
       inProcessPairs: Math.max(0, o.totalPares - shippedPairs)
@@ -3665,23 +3666,20 @@ export const PipelinePedidoView: React.FC = () => {
   // Fuente unica: pedidos siempre desde el ERP server-side (universo completo del
   // FDB). Sin fallback al bootstrap limitado.
   const allOrders = operationalData ? erpOrdersWithMetrics : [];
-  type PipelineOrderRow = typeof allOrders[number];
   void fallbackOrdersWithMetrics;
   const isOpenOrder = (o: { totalPares: number; shippedPairs: number; status?: string; estatus?: string }) =>
     o.shippedPairs < o.totalPares && o.status !== 'CANCELADO' && o.estatus !== 'CANCELADO';
 
   // Unique attribute pools for Filter dropdowns
   const clientOptions = Array.from(new Set(allOrders.map(o => o.cliente || o.clientName || ''))).filter(Boolean);
-  const modelOptions = Array.from(new Set(allOrders.map(o => o.modelo || o.modelName || ''))).filter(Boolean);
-  const colorOptions = Array.from(new Set(allOrders.map(o => o.color || ''))).filter(Boolean);
+  const modelOptions = Array.from(new Set(allOrders.flatMap(o => o.modelBreakdown?.length ? o.modelBreakdown.map(model => model.modelo) : [o.modelo]))).filter(Boolean);
+  const colorOptions = Array.from(new Set(allOrders.flatMap(o => o.modelBreakdown?.length ? o.modelBreakdown.map(model => model.color) : [o.color]))).filter(Boolean);
 
   // Apply filters
   const filteredAllOrders = allOrders.filter(o => {
     const clientVal = o.cliente || o.clientName || '';
     const ocVal = o.oc || '';
     const pedVal = o.id || '';
-    const modelVal = o.modelo || o.modelName || '';
-    const colorVal = o.color || '';
     const altaVal = o.fechaAlta || o.createdAt || '';
     const compVal = o.fechaCompromiso || o.deliveryDate || '';
     const estVal = o.estatus || o.status || '';
@@ -3690,8 +3688,12 @@ export const PipelinePedidoView: React.FC = () => {
     if (filtroCliente && !clientVal.toLowerCase().includes(filtroCliente.toLowerCase())) return false;
     if (filtroOC && !ocVal.toLowerCase().includes(filtroOC.toLowerCase())) return false;
     if (filtroPedido && !pedVal.toLowerCase().includes(filtroPedido.toLowerCase())) return false;
-    if (filtroModelo && modelVal !== filtroModelo) return false;
-    if (filtroColor && colorVal !== filtroColor) return false;
+    if (filtroModelo || filtroColor) {
+      const models = o.modelBreakdown?.length ? o.modelBreakdown : [o];
+      if (!models.some(model =>
+        (!filtroModelo || model.modelo === filtroModelo) && (!filtroColor || model.color === filtroColor)
+      )) return false;
+    }
     if (filtroFechaAlta && !altaVal.includes(filtroFechaAlta)) return false;
     if (filtroFechaCompromiso && !compVal.includes(filtroFechaCompromiso)) return false;
     if (filtroEstatus && estVal !== filtroEstatus) return false;
@@ -3743,51 +3745,6 @@ export const PipelinePedidoView: React.FC = () => {
     const h = Math.floor(min / 60);
     const m = Math.floor(min % 60);
     return `${h}h ${String(m).padStart(2, '0')}m`;
-  };
-
-  const daysBetweenDates = (start?: string, end?: string): number | null => {
-    const startMs = dateOnlyTime(start);
-    const endMs = dateOnlyTime(end);
-    if (startMs === null || endMs === null) return null;
-    return Math.max(0, Math.round((endMs - startMs) / 86_400_000));
-  };
-
-  const elapsedProductionDays = (start?: string): number | null => {
-    const startMs = dateOnlyTime(start);
-    const todayMs = dateOnlyTime(new Date().toISOString());
-    if (startMs === null || todayMs === null) return null;
-    return Math.max(0, Math.round((todayMs - startMs) / 86_400_000));
-  };
-
-  const percentage = (part: number | null, total: number | null): number => {
-    if (part === null || total === null || total <= 0) return 0;
-    return Math.round((part / total) * 100);
-  };
-
-  const getOrderProgressScheduleMetrics = (o: PipelineOrderRow) => {
-    const dateAlta = o.fechaAlta?.split('T')[0] || o.createdAt?.split('T')[0] || 'N/A';
-    const dateComp = o.fechaCompromiso?.split('T')[0] || o.deliveryDate?.split('T')[0] || 'N/A';
-    const programmedDays = daysBetweenDates(dateAlta, dateComp);
-    const elapsedDays = elapsedProductionDays(dateAlta);
-    const productionDaysPct = percentage(elapsedDays, programmedDays);
-    const facturacionPairs = getCompletedPairsFromStages(o.pairsByStage, o.shippedPairs || 0);
-    const producedPairs = getProducedPairsFromStages(o.pairsByStage, o.producedPairs ?? o.shippedPairs ?? 0);
-    const progressPct = percentage(producedPairs, o.totalPares);
-    const remainingPairs = Math.max(0, o.totalPares - producedPairs);
-    const remainingPct = Math.max(0, 100 - progressPct);
-
-    return {
-      dateAlta,
-      dateComp,
-      programmedDays,
-      elapsedDays,
-      productionDaysPct,
-      facturacionPairs,
-      producedPairs,
-      progressPct,
-      remainingPairs,
-      remainingPct
-    };
   };
 
   const handleClearFilters = () => {
@@ -3946,10 +3903,11 @@ export const PipelinePedidoView: React.FC = () => {
 
           {/* Modelo */}
           <div className="space-y-1">
-            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-450 block">
+            <label htmlFor="pipeline-pedido-modelo" className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-450 block">
               Modelo EVA
             </label>
             <select
+              id="pipeline-pedido-modelo"
               value={filtroModelo}
               onChange={(e) => setFiltroModelo(e.target.value)}
               className="w-full bg-slate-900 border border-slate-800 rounded-lg p-1.5 text-xs text-slate-200 focus:outline-none"
@@ -3963,10 +3921,11 @@ export const PipelinePedidoView: React.FC = () => {
 
           {/* Color */}
           <div className="space-y-1">
-            <label className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-450 block">
+            <label htmlFor="pipeline-pedido-color" className="text-[10px] uppercase font-mono tracking-wider font-bold text-slate-450 block">
               Color Pigmento
             </label>
             <select
+              id="pipeline-pedido-color"
               value={filtroColor}
               onChange={(e) => setFiltroColor(e.target.value)}
               className="w-full bg-slate-900 border border-slate-800 rounded-lg p-1.5 text-xs text-slate-200 focus:outline-none"
@@ -4314,7 +4273,7 @@ export const PipelinePedidoView: React.FC = () => {
       <div className="grid grid-cols-1 gap-6">
         
         {/* Table Spreadsheet container */}
-        <div className="bg-slate-950 border border-slate-900 rounded-xl p-5 shadow-2xl flex flex-col justify-between overflow-hidden">
+        <div className="min-w-0 bg-slate-950 border border-slate-900 rounded-xl p-3 sm:p-5 shadow-2xl flex flex-col justify-between overflow-hidden">
           
           <div className="space-y-4">
             <div className="flex justify-between items-center flex-wrap gap-2">
@@ -4329,94 +4288,14 @@ export const PipelinePedidoView: React.FC = () => {
               </span>
             </div>
 
-            {/* Core Table View Scroll */}
-            <div className="overflow-x-auto border border-slate-900 rounded-lg scrollbar-thin">
-              <PaginatedTable<(typeof filteredOrders)[number]> data={filteredOrders}>
-            {pageRows => (
-          <table className="w-full text-left border-collapse select-none">
-                <thead>
-                  <tr className="bg-slate-900 border-b border-slate-800 text-[10px] font-mono text-slate-400 uppercase tracking-wider leading-none">
-                    <th className="py-3 px-3 min-w-[130px] font-bold">Cliente</th>
-                    <th className="py-3 px-3 min-w-[90px] font-bold">Compra OC</th>
-                    <th className="py-3 px-3 min-w-[110px] font-bold">Folio Pedido</th>
-                    <th className="py-3 px-3 min-w-[90px] font-bold">Fecha Alta</th>
-                    <th className="py-3 px-3 min-w-[100px] font-bold">Fecha Comp.</th>
-                    <th className="py-3 px-3 min-w-[85px] font-bold text-right">Días Prog.</th>
-                    <th className="py-3 px-3 min-w-[95px] font-bold text-right">% Días Prod.</th>
-                    <th className="py-3 px-3 min-w-[95px] font-bold text-right">% Progreso</th>
-                    <th className="py-3 px-3 min-w-[90px] font-bold text-right">Total Pares</th>
-                    <th className="py-3 px-3 min-w-[110px] font-bold text-right">Pares Producidos</th>
-                    <th className="py-3 px-3 min-w-[110px] font-bold text-right">Pares Restantes</th>
-                    <th className="py-3 px-3 min-w-[95px] font-bold text-right">% Restante</th>
-                    <th className="py-3 px-2 min-w-[65px] text-center text-blue-400 font-extrabold bg-blue-950/10">Alta</th>
-                    <th className="py-3 px-2 min-w-[65px] text-center text-slate-350 font-extrabold bg-slate-900/10">Alm.</th>
-                    <th className="py-3 px-2 min-w-[65px] text-center text-amber-500 font-extrabold bg-amber-950/10">Inye.</th>
-                    <th className="py-3 px-2 min-w-[65px] text-center text-purple-400 font-extrabold bg-purple-950/10">Est.</th>
-                    <th className="py-3 px-2 min-w-[65px] text-center text-rose-450 font-extrabold bg-rose-950/10">Adu.</th>
-                    <th className="py-3 px-2 min-w-[65px] text-center text-indigo-400 font-extrabold bg-indigo-950/10">Bnd.</th>
-                    <th className="py-3 px-2 min-w-[65px] text-center text-emerald-400 font-extrabold bg-emerald-950/10">Emb.</th>
-                    <th className="py-3 px-2 min-w-[75px] text-center text-teal-400 font-extrabold bg-teal-950/10">Fact.</th>
-                    <th className="py-3 px-3 min-w-[95px] font-bold">Estatus</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-900 text-[11px] font-mono">
-                  {filteredOrders.length === 0 ? (
-                    <tr>
-                      <td colSpan={21} className="py-12 text-center text-slate-500 text-xs">
-                        ⚠️ No se encontraron pedidos con los criterios ingresados.
-                      </td>
-                    </tr>
-                  ) : (
-                    pageRows.map(o => {
-                      const isSelected = activeSelectedOrder?.id === o.id;
-                      const metrics = getOrderProgressScheduleMetrics(o);
-
-                      return (
-                        <tr 
-                          key={o.id}
-                          onClick={() => {
-                            setSelectedOrderId(o.id);
-                            setShowOrderPanel(true);
-                          }}
-                          className={`hover:bg-slate-900/60 transition cursor-pointer ${isSelected ? 'bg-slate-900 border-l-4 border-l-cyan-500' : ''}`}
-                        >
-                          <td className="py-3 px-3 font-sans font-medium text-slate-350 truncate max-w-[150px]" title={o.cliente || o.clientName}>{o.cliente || o.clientName}</td>
-                          <td className="py-3 px-3 text-slate-400">{o.oc || 'N/A'}</td>
-                          <td className="py-3 px-3 font-bold text-cyan-400 font-mono">{o.id}</td>
-                          <td className="py-3 px-3 text-slate-450">{metrics.dateAlta}</td>
-                          <td className="py-3 px-3 text-slate-300 font-semibold">{metrics.dateComp}</td>
-                          <td className="py-3 px-3 text-right text-slate-300">{metrics.programmedDays ?? 'N/A'}</td>
-                          <td className="py-3 px-3 text-right text-cyan-300 font-bold">{metrics.productionDaysPct}%</td>
-                          <td className="py-3 px-3 text-right text-emerald-300 font-bold">{metrics.progressPct}%</td>
-                          <td className="py-3 px-3 text-right font-black text-slate-100">{o.totalPares.toLocaleString()}</td>
-                          <td className="py-3 px-3 text-right font-black text-cyan-300">{metrics.producedPairs.toLocaleString()}</td>
-                          <td className="py-3 px-3 text-right font-black text-amber-300">{metrics.remainingPairs.toLocaleString()}</td>
-                          <td className="py-3 px-3 text-right text-amber-300 font-bold">{metrics.remainingPct}%</td>
-                          
-                          {/* 7 Stage details mapped individually with custom background densities */}
-                          <td className="py-3 px-2 text-center text-blue-300 bg-blue-950/5">{(o.pairsByStage['alta_pedido'] || 0).toLocaleString()}</td>
-                          <td className="py-3 px-2 text-center text-slate-300 bg-slate-900/5">{(o.pairsByStage['almacen'] || 0).toLocaleString()}</td>
-                          <td className="py-3 px-2 text-center text-amber-400 bg-amber-950/5">{(o.pairsByStage['inyeccion'] || 0).toLocaleString()}</td>
-                          <td className="py-3 px-2 text-center text-purple-300 bg-purple-950/5">{(o.pairsByStage['estabilizacion'] || 0).toLocaleString()}</td>
-                          <td className="py-3 px-2 text-center text-rose-300 bg-rose-950/5">{(o.pairsByStage['aduana'] || 0).toLocaleString()}</td>
-                          <td className="py-3 px-2 text-center text-indigo-300 bg-indigo-950/5">{(o.pairsByStage['banda'] || 0).toLocaleString()}</td>
-                          <td className="py-3 px-2 text-center text-emerald-400 bg-emerald-950/5">{(o.pairsByStage['embarque'] || 0).toLocaleString()}</td>
-                          <td className="py-3 px-2 text-center text-teal-300 bg-teal-950/5">{metrics.facturacionPairs.toLocaleString()}</td>
-                          
-                          <td className="py-3 px-3">
-                            <span className="px-1.5 py-0.5 rounded-md uppercase font-black text-[9px] bg-slate-900 text-slate-300 border border-slate-800">
-                              {o.status}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            )}
-          </PaginatedTable>
-            </div>
+            <OrderPipelineTable
+              orders={filteredOrders}
+              selectedOrderId={activeSelectedOrder?.id}
+              onSelectOrder={orderId => {
+                setSelectedOrderId(orderId);
+                setShowOrderPanel(true);
+              }}
+            />
 
           </div>
 

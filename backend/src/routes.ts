@@ -8,7 +8,7 @@ import type { DashboardRepository } from './repository.js';
 import { AccessService } from './access-service.js';
 import { createAccessRoutes, accessErrorHandler } from './access-routes.js';
 import { protectDashboardData, scopeBootstrap, scopeOperational } from './data-access.js';
-import { aiChatBodySchema, dateRangeQuerySchema, discountBodySchema, entitySchema, erpListQuerySchema, idParamSchema, movimientosQuerySchema, patchSchema, stageBodySchema, statusBodySchema } from './validation.js';
+import { aiChatBodySchema, dateRangeQuerySchema, discountBodySchema, entitySchema, erpListQuerySchema, erpOperationalQuerySchema, idParamSchema, movimientosQuerySchema, patchSchema, stageBodySchema, statusBodySchema } from './validation.js';
 
 export function createRoutes(
   repository: DashboardRepository,
@@ -161,8 +161,10 @@ export function createRoutes(
   router.get('/api/erp/operativo', async (req, res, next) => {
     try {
       if (!erp.enabled) return res.status(503).json(getTarjetaViajeraStub('operativo'));
-      const { fechaInicio, fechaFin } = dateRangeQuerySchema.parse(req.query);
-      res.json(scopeOperational(await erp.getOperational(fechaInicio, fechaFin), req.access!.permissions));
+      const { fechaInicio, fechaFin, includeOrderModels } = erpOperationalQuerySchema.parse(req.query);
+      const permissions = req.access!.permissions;
+      const canReadModels = includeOrderModels === '1' && permissions.includes('pipeline_pedido.view');
+      res.json(scopeOperational(await erp.getOperational(fechaInicio, fechaFin, canReadModels), permissions));
     } catch (error) {
       next(error);
     }

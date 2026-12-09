@@ -107,6 +107,19 @@ export interface StagePipelineRow {
   saturation: StageSaturation;
 }
 
+export interface OrderPipelineModel {
+  key: string;
+  modelo: string;
+  color: string;
+  oc: string | null;
+  fechaAlta: string | null;
+  fechaCompromiso: string | null;
+  totalPares: number;
+  producedPairs: number;
+  shippedPairs: number;
+  pairsByStage: Record<string, number>;
+}
+
 export interface OrderPipelineRow {
   id: string;
   cliente: string;
@@ -132,6 +145,7 @@ export interface OrderPipelineRow {
   notes: string | null;
   plannedPairsBySize: Record<string, number>;
   shippedPairsBySize: Record<string, number>;
+  modelBreakdown?: OrderPipelineModel[];
 }
 
 export interface OrderRiskSummary {
@@ -206,8 +220,9 @@ function patch<T>(path: string, payload: unknown): Promise<T> {
 const ERP_OPERATIVO_CACHE_MS = 60_000;
 const erpOperativoCache = new Map<string, { at: number; promise: Promise<ErpOperationalResponse> }>();
 
-function getCachedErpOperativo(fechaInicio: string, fechaFin: string): Promise<ErpOperationalResponse> {
+function getCachedErpOperativo(fechaInicio: string, fechaFin: string, includeOrderModels: boolean): Promise<ErpOperationalResponse> {
   const qs = new URLSearchParams({ fechaInicio, fechaFin });
+  if (includeOrderModels) qs.set('includeOrderModels', '1');
   const key = qs.toString();
   const cached = erpOperativoCache.get(key);
   if (cached && Date.now() - cached.at < ERP_OPERATIVO_CACHE_MS) return cached.promise;
@@ -261,8 +276,8 @@ export const dashboardApi = {
     const qs = new URLSearchParams({ fechaInicio, fechaFin });
     return request<EjecutivoData>(`/api/erp/ejecutivo?${qs}`);
   },
-  erpOperativo: (fechaInicio: string, fechaFin: string) => {
-    return getCachedErpOperativo(fechaInicio, fechaFin);
+  erpOperativo: (fechaInicio: string, fechaFin: string, { includeOrderModels = false } = {}) => {
+    return getCachedErpOperativo(fechaInicio, fechaFin, includeOrderModels);
   },
   erpMovimientos: (fechaInicio: string, fechaFin: string, limit = 50) => {
     const qs = new URLSearchParams({ fechaInicio, fechaFin, limit: String(limit) });

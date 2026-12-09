@@ -140,6 +140,19 @@ export interface StagePipelineRow {
   saturation: StageSaturation;
 }
 
+export interface OrderPipelineModel {
+  key: string;
+  modelo: string;
+  color: string;
+  oc: string | null;
+  fechaAlta: string | null;
+  fechaCompromiso: string | null;
+  totalPares: number;
+  producedPairs: number;
+  shippedPairs: number;
+  pairsByStage: Record<string, number>;
+}
+
 export interface OrderPipelineRow {
   id: string;
   cliente: string;
@@ -165,6 +178,7 @@ export interface OrderPipelineRow {
   notes: string | null;
   plannedPairsBySize: Record<string, number>;
   shippedPairsBySize: Record<string, number>;
+  modelBreakdown?: OrderPipelineModel[];
 }
 
 export interface OrderRiskSummary {
@@ -228,7 +242,7 @@ export interface ErpService {
   getSyncStatus(): Promise<ErpRecord | null>;
   getEjecutivoDashboard(fechaInicio: string, fechaFin: string): Promise<EjecutivoData>;
   getMovimientos(fechaInicio: string, fechaFin: string, limit: number): Promise<MovimientoRow[]>;
-  getOperational(fechaInicio: string, fechaFin: string): Promise<ErpOperationalResponse>;
+  getOperational(fechaInicio: string, fechaFin: string, includeOrderModels?: boolean): Promise<ErpOperationalResponse>;
 }
 
 export function getTarjetaViajeraStub(id: string) {
@@ -781,7 +795,7 @@ class PgErpService implements ErpService {
     }));
   }
 
-  async getOperational(fechaInicio: string, fechaFin: string): Promise<ErpOperationalResponse> {
+  async getOperational(fechaInicio: string, fechaFin: string, includeOrderModels = false): Promise<ErpOperationalResponse> {
     const [areaStockRows, ejecutivo, movements, sync, metaRows, activeRows, modelRows, clientsRows, catalogModelsRows, deptRows, lineRows, combinationRows, stageRows, orderRows, loteRows] = await Promise.all([
       this.pool.query<ErpRecord>(AREA_STOCK_SQL),
       this.getEjecutivoDashboard(fechaInicio, fechaFin),
@@ -1221,6 +1235,8 @@ class PgErpService implements ErpService {
              p.pedido_cliente as oc,
              coalesce(e.nombre, lp.estilo, 'S/Modelo') as modelo,
              coalesce(cb.nombre, lp.piecol, lp.combina, 'N/D') as color,
+             nullif(btrim(lp.estilo), '') as model_code,
+             coalesce(nullif(btrim(lp.combina), ''), nullif(btrim(lp.piecol), '')) as color_code,
              lp.fecha_programacion,
              p.fecha_salida as pedido_fecha_salida,
              coalesce(
@@ -1263,6 +1279,8 @@ class PgErpService implements ErpService {
              coalesce(p.pedido_cliente, pr.pedido_cliente) as oc,
              coalesce(e.nombre, pr.estilo, 'S/Modelo') as modelo,
              coalesce(cb.nombre, pr.piecol, pr.combina, 'N/D') as color,
+             nullif(btrim(pr.estilo), '') as model_code,
+             coalesce(nullif(btrim(pr.combina), ''), nullif(btrim(pr.piecol), '')) as color_code,
              pr.fecha_programacion,
              coalesce(p.fecha_salida, pr.fecha_salida) as pedido_fecha_salida,
              'alta_pedido' as stage_id,
@@ -1293,6 +1311,41 @@ class PgErpService implements ErpService {
            select id, stage_id, sum(pares)::int as pairs
            from order_items
            group by id, stage_id
+         ),
+         model_stage_pairs as (
+           -- Use the same assigned lots and pending programming rows as the parent order.
+           select id, model_code, color_code, stage_id,
+                  max(modelo) as modelo, max(color) as color, max(oc) as oc,
+                  min(fecha_programacion) as fecha_alta, max(pedido_fecha_salida) as fecha_compromiso,
+                  sum(pares)::int as pairs,
+                  coalesce(sum(pares) filter (where produced), 0)::int as produced_pairs,
+                  coalesce(sum(pares) filter (where shipped), 0)::int as shipped_pairs
+           from order_items
+           where $3::boolean
+           group by id, model_code, color_code, stage_id
+         ),
+         model_totals as (
+           select id, model_code, color_code,
+                  max(modelo) as modelo, max(color) as color, max(oc) as oc,
+                  min(fecha_alta)::text as fecha_alta, max(fecha_compromiso)::text as fecha_compromiso,
+                  sum(pairs)::int as total_pares,
+                  sum(produced_pairs)::int as produced_pairs, sum(shipped_pairs)::int as shipped_pairs,
+                  jsonb_object_agg(stage_id, pairs) as pairs_by_stage
+           from model_stage_pairs
+           group by id, model_code, color_code
+         ),
+         model_breakdowns as (
+           select id, jsonb_agg(
+             jsonb_build_object(
+               'key', jsonb_build_array(model_code, color_code)::text,
+               'modelo', modelo, 'color', color, 'oc', oc,
+               'fechaAlta', fecha_alta, 'fechaCompromiso', fecha_compromiso,
+               'totalPares', total_pares, 'producedPairs', produced_pairs, 'shippedPairs', shipped_pairs,
+               'pairsByStage', pairs_by_stage
+             ) order by modelo, color, model_code, color_code
+           ) as models
+           from model_totals
+           group by id
          ),
          dominant as (
            select id, stage_id
@@ -1366,20 +1419,22 @@ class PgErpService implements ErpService {
            case when r.total_pares > 0 then least(100, round(r.produced_pairs::numeric / r.total_pares * 100)::int) else 0 end as progress,
            d.stage_id as dominant_stage,
            jsonb_object_agg(sp.stage_id, sp.pairs) as pairs_by_stage,
+           mb.models as model_breakdown,
            coalesce(ps.pairs_by_size, '{}'::jsonb) as planned_pairs_by_size,
            coalesce(ss.pairs_by_size, '{}'::jsonb) as shipped_pairs_by_size,
            case when r.fecha_compromiso is null then null else (r.fecha_compromiso::date - current_date)::int end as days_left
          from rollup r
          left join dominant d on d.id = r.id
          left join stage_pairs sp on sp.id = r.id
+         left join model_breakdowns mb on mb.id = r.id
          left join planned_sizes ps on ps.id = r.id
          left join shipped_sizes ss on ss.id = r.id
          group by r.id, r.cliente, r.oc, r.modelo, r.color, r.fecha_alta, r.fecha_compromiso, r.batches_count,
                   r.total_pares, r.produced_pairs, r.shipped_pairs, r.in_process_pairs, r.avg_time_min, d.stage_id,
-                  r.origin, r.discount_percentage, r.credit_days, r.notes, ps.pairs_by_size, ss.pairs_by_size
+                  r.origin, r.discount_percentage, r.credit_days, r.notes, ps.pairs_by_size, ss.pairs_by_size, mb.models
          order by r.fecha_compromiso nulls last, r.id`
         ,
-        [config.PLANT_TZ, config.BIGZAP_PLANT_ACTIVE_DAYS]
+        [config.PLANT_TZ, config.BIGZAP_PLANT_ACTIVE_DAYS, includeOrderModels]
       ),
       this.pool.query<ErpRecord>(
         `with last_scans as (
@@ -1511,7 +1566,8 @@ class PgErpService implements ErpService {
         creditDays: row.credit_days == null ? null : Number(row.credit_days),
         notes: row.notes == null ? null : String(row.notes),
         plannedPairsBySize: normalizeSizePairs(row.planned_pairs_by_size),
-        shippedPairsBySize: normalizeSizePairs(row.shipped_pairs_by_size)
+        shippedPairsBySize: normalizeSizePairs(row.shipped_pairs_by_size),
+        ...(includeOrderModels && { modelBreakdown: (row.model_breakdown as OrderPipelineModel[] | null) ?? [] })
       };
     });
     const activeOrderTotals = orderPipeline
