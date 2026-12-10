@@ -84,3 +84,24 @@ export function productionExits(events: ScanEvent[]) {
   }
   return [...exits.values()];
 }
+
+export interface ProductionOrderShare {
+  folio: number | null;
+  pedido: string;
+  pares: number;
+}
+
+/** Keep one production row per scan and reconcile the order detail to its physical volume. */
+export function productionOrderBreakdown(total: number, orders: ProductionOrderShare[]) {
+  const assigned = orders.reduce((sum, order) => sum + order.pares, 0);
+  if (orders.length === 1 && assigned === 0) {
+    return { pedido: orders[0].pedido, pedidos: [{ ...orders[0], pares: total }] };
+  }
+
+  const pedidos = assigned <= total ? orders.filter(order => order.pares > 0) : [];
+  const unassigned = assigned <= total ? total - assigned : total;
+  if (unassigned > 0 || pedidos.length === 0) {
+    pedidos.push({ folio: null, pedido: 'S/Pedido', pares: unassigned });
+  }
+  return { pedido: pedidos.map(order => order.pedido).join(' / '), pedidos };
+}

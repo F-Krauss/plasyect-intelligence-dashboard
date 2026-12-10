@@ -1,3 +1,4 @@
+import { daysLeftFromDate } from './plant-date.js';
 import type { Batch, Order, StageId, TenantId } from './domain.js';
 
 /**
@@ -103,13 +104,12 @@ function minutesSince(iso: string | null): number | undefined {
 }
 
 function deliveryRisk(fechaSalida: string | null, entregado: boolean): 'BAJO' | 'MEDIO' | 'ALTO' | 'VENCIDO' {
-  if (entregado || !fechaSalida) return 'BAJO';
-  const due = new Date(fechaSalida).getTime();
-  if (Number.isNaN(due)) return 'BAJO';
-  const days = (due - Date.now()) / (24 * 3600 * 1000);
+  if (entregado) return 'BAJO';
+  const days = daysLeftFromDate(fechaSalida);
+  if (days === null) return 'BAJO';
   if (days < 0) return 'VENCIDO';
-  if (days < 3) return 'ALTO';
-  if (days < 7) return 'MEDIO';
+  if (days <= 3) return 'ALTO';
+  if (days <= 7) return 'MEDIO';
   return 'BAJO';
 }
 

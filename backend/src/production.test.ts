@@ -1,6 +1,6 @@
 import { summarizeOrderRisk, type OrderPipelineRow } from './erp.js';
 import { describe, expect, it } from 'vitest';
-import { productionExits, type ScanEvent } from './production.js';
+import { productionOrderBreakdown, productionExits, type ScanEvent } from './production.js';
 const scan=(lote:number,gen_por:string|null,depto:string,day='02'):ScanEvent=>({programa:1,lote,gen_por,depto,escaneado_at:`2026-11-${day}T16:00:00Z`});
 describe('BigZap scan exits',()=>{
   it('credits the origin, even if the lot traverses several areas between synchronizations',()=>{
@@ -49,4 +49,21 @@ it('a fully produced order remains open until its pairs have an exit scan', () =
   const ready = { totalPares: 100, producedPairs: 100, shippedPairs: 0, progress: 100, risk: 'VENCIDO' } as OrderPipelineRow;
   const shipped = { ...ready, shippedPairs: 100 };
   expect(summarizeOrderRisk([ready, shipped])).toMatchObject({ totalOpen: 1, vencido: 1 });
+});
+
+describe('production by order for a shared traveler card', () => {
+  const orders = [
+    { folio: 100, pedido: 'OC-A', pares: 40 },
+    { folio: 200, pedido: 'OC-B', pares: 60 }
+  ];
+
+  it('reports the two order shares without adding any production to the scan', () => {
+    expect(productionOrderBreakdown(100, orders)).toEqual({ pedido: 'OC-A / OC-B', pedidos: orders });
+  });
+
+  it('keeps unmatched pairs visible and does not credit inconsistent detail', () => {
+    const unassigned = { folio: null, pedido: 'S/Pedido' };
+    expect(productionOrderBreakdown(110, orders).pedidos).toEqual([...orders, { ...unassigned, pares: 10 }]);
+    expect(productionOrderBreakdown(90, orders).pedidos).toEqual([{ ...unassigned, pares: 90 }]);
+  });
 });

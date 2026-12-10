@@ -1,3 +1,5 @@
+import { todayPlantDate } from './calendar';
+
 export interface OrderScheduleSource {
   fechaAlta?: string | null;
   fechaCompromiso?: string | null;
@@ -21,7 +23,7 @@ function daysBetween(start: string, end: string) {
   return Math.max(0, Math.round((endMs - startMs) / 86_400_000));
 }
 
-export function getOrderProgressScheduleMetrics(order: OrderScheduleSource, today = new Date().toISOString()) {
+export function getOrderProgressScheduleMetrics(order: OrderScheduleSource, today = todayPlantDate()) {
   const dateAlta = order.fechaAlta?.split('T')[0] || order.createdAt?.split('T')[0] || 'N/A';
   const dateComp = order.fechaCompromiso?.split('T')[0] || order.deliveryDate?.split('T')[0] || 'N/A';
   const programmedDays = daysBetween(dateAlta, dateComp);

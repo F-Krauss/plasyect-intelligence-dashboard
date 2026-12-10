@@ -1,8 +1,9 @@
-import { AREA_STOCK_SQL, BANDA_PT_EFFECTIVE_AT, SCAN_EXITS_CTE } from './production.js';
+import { AREA_STOCK_SQL, BANDA_PT_EFFECTIVE_AT, SCAN_EXITS_CTE, productionOrderBreakdown, type ProductionOrderShare } from './production.js';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { config, hasDatabaseUrl, hasSupabaseConfig } from './config.js';
 import { getPool } from './db.js';
 import { mapTarjetaToBatch, type TarjetaViajeraRow } from './bigzap-map.js';
+import { daysLeftFromDate } from './plant-date.js';
 import type { Batch } from './domain.js';
 
 /**
@@ -425,14 +426,6 @@ function hourInTz(value: unknown, tz: string): number {
   return Number.parseInt(hour, 10) % 24;
 }
 
-function daysLeftFromDate(value: unknown, today = new Date()): number | null {
-  if (!value) return null;
-  const due = new Date(String(value).slice(0, 10) + 'T12:00:00Z');
-  if (Number.isNaN(due.getTime())) return null;
-  const base = new Date(today.toISOString().slice(0, 10) + 'T12:00:00Z');
-  return Math.ceil((due.getTime() - base.getTime()) / 86_400_000);
-}
-
 const PLANT_FLOOR_STATUSES = new Set(['15', '20', '25', '30', '35', '39', '40']);
 const OPERATIONAL_ORDER_STATUSES = new Set(['01', ...PLANT_FLOOR_STATUSES]);
 
@@ -635,7 +628,7 @@ class PgErpService implements ErpService {
 
   async getEjecutivoDashboard(fechaInicio: string, fechaFin: string): Promise<EjecutivoData> {
     const [prodRows, calidadRows] = await Promise.all([
-      this.pool.query<ErpRecord>(
+      this.pool.query<ErpRecord & { pedidos: ProductionOrderShare[] }>(
         `with ${SCAN_EXITS_CTE},
          completed_local as (
            -- event_at es timestamptz (UTC). Lo bajamos a hora de pared de la
@@ -647,7 +640,7 @@ class PgErpService implements ErpService {
          )
          SELECT
            c.programa::text || '-' || c.lote::text AS lote,
-           COALESCE(pe.pedido_cliente, lp.pedido::text, 'S/Pedido') AS pedido,
+           COALESCE(lp.pedidos, '[]'::jsonb) AS pedidos,
            c.area,
            c.event_local::date::text AS fecha,
            lpad(extract(hour from c.event_local)::int::text, 2, '0') || ':00' AS hora,
@@ -669,18 +662,24 @@ class PgErpService implements ErpService {
          LEFT JOIN public.bigzap_estilos e ON e.codigo = coalesce(l.estilo, pt.estilo)
          LEFT JOIN public.bigzap_combinaciones cb ON cb.codigo = coalesce(l.combina, l.piecol, pt.combina, pt.piecol)
          LEFT JOIN LATERAL (
-           SELECT pedido
+           SELECT jsonb_agg(jsonb_build_object(
+             'folio', detail.pedido,
+             'pedido', coalesce(nullif(trim(pe.pedido_cliente), ''), detail.pedido::text),
+             'pares', detail.pares
+           ) ORDER BY detail.pedido) AS pedidos
            FROM (
-             SELECT pedido, renglon FROM public.bigzap_lotes_pedidos
-             WHERE programa = l.programa AND lote = l.lote
-             UNION ALL
-             SELECT pedido, renglon FROM public.bigzap_pt_lotes_detalle
-             WHERE programa = pt.programa AND lote = pt.lote
-           ) details
-           ORDER BY pedido, renglon
-           LIMIT 1
+             SELECT pedido, sum(greatest(pares, 0)) AS pares
+             FROM (
+               SELECT pedido, pares FROM public.bigzap_lotes_pedidos
+               WHERE programa = l.programa AND lote = l.lote
+               UNION ALL
+               SELECT pedido, pares FROM public.bigzap_pt_lotes_detalle
+               WHERE programa = pt.programa AND lote = pt.lote
+             ) lines
+             GROUP BY pedido
+           ) detail
+           LEFT JOIN public.bigzap_pedidos pe ON pe.folio = detail.pedido
          ) lp ON true
-         LEFT JOIN public.bigzap_pedidos pe ON pe.folio = lp.pedido
          WHERE c.event_local::date BETWEEN $1::date AND $2::date
            AND (l.lote IS NOT NULL OR pt.lote IS NOT NULL)
          ORDER BY fecha, area, hora`,
@@ -723,9 +722,9 @@ class PgErpService implements ErpService {
     ]);
 
     const produccion: HourlyProductionRow[] = prodRows.rows.map(r => ({
+      ...productionOrderBreakdown(Number(r.produccion_real ?? 0), r.pedidos),
       id: `${String(r.lote ?? '')}_${String(r.fecha ?? '')}_${String(r.hora ?? '00:00')}_${String(r.area ?? '')}`,
       tarjetaViajera: String(r.lote ?? ''),
-      pedido: String(r.pedido ?? 'S/Pedido'),
       lote: String(r.lote ?? ''),
       area: String(r.area ?? ''),
       fecha: String(r.fecha ?? ''),
@@ -1178,36 +1177,37 @@ class PgErpService implements ErpService {
            where escaneado_at is not null
            group by programa, lote
          ),
-         ranked_lotes as (
-           select
-             lp.programa,
-             lp.lote,
-             lp.pedido,
-             lp.renglon,
-             lp.cliente,
-             lp.corrida,
-             lp.pares,
-             lp.pares_por_talla,
-             l.estilo,
-             l.piecol,
-             l.combina,
-             l.fecha_programacion,
-             l.status_depto,
-             l.cancelado,
-             dense_rank() over (
-               partition by lp.pedido, lp.renglon
-               order by l.fecha_programacion desc nulls last, l.synced_at desc, lp.programa desc
-             ) as generation_rank
+         live_lotes as (
+           select lp.*, l.estilo, l.piecol, l.combina, l.fecha_programacion,
+                  l.status_depto, l.synced_at as lot_synced_at, pr.pares_renglon
            from public.bigzap_lotes_pedidos lp
            join public.bigzap_lotes l on l.programa = lp.programa and l.lote = lp.lote
            join public.bigzap_programacion_renglones pr on pr.pedido = lp.pedido and pr.renglon = lp.renglon
-           where lp.pedido is not null
+           where not l.cancelado
+         ),
+         program_quantities as (
+           select pedido, renglon, programa, max(fecha_programacion) as fecha_programacion,
+                  max(lot_synced_at) as synced_at, sum(greatest(pares, 0)) as pares
+           from live_lotes
+           group by pedido, renglon, programa
+         ),
+         ranked_programs as (
+           select pedido, renglon, programa, pares,
+                  row_number() over by_generation as generation_rank,
+                  sum(pares) over by_generation as cumulative_pairs
+           from program_quantities
+           window by_generation as (
+             partition by pedido, renglon
+             order by fecha_programacion desc nulls last, synced_at desc, programa desc
+             rows unbounded preceding
+           )
          ),
          current_lotes_source as (
-           select *
-           from ranked_lotes
-           where generation_rank = 1
-             and cancelado = false
+           select l.*
+           from live_lotes l
+           join ranked_programs p using (pedido, renglon, programa)
+           -- Conservar programas completos mientras quepan en el renglón.
+           where p.generation_rank = 1 or (p.pares > 0 and p.cumulative_pairs <= l.pares_renglon)
          ),
          plant_visible_orders as (
            select distinct lp.pedido
@@ -1434,7 +1434,7 @@ class PgErpService implements ErpService {
            mb.models as model_breakdown,
            coalesce(ps.pairs_by_size, '{}'::jsonb) as planned_pairs_by_size,
            coalesce(ss.pairs_by_size, '{}'::jsonb) as shipped_pairs_by_size,
-           case when r.fecha_compromiso is null then null else (r.fecha_compromiso::date - current_date)::int end as days_left
+           case when r.fecha_compromiso is null then null else (r.fecha_compromiso::date - (now() at time zone $1)::date)::int end as days_left
          from rollup r
          left join dominant d on d.id = r.id
          left join stage_pairs sp on sp.id = r.id
@@ -1749,31 +1749,34 @@ class SupabaseErpService implements ErpService {
         .gt('pares', 0),
       this.supabase.from('bigzap_lotes').select('programa, lote, pares, estilo, piecol, combina, status_depto'),
       this.supabase.from('bigzap_estilos').select('codigo, nombre'),
-      this.supabase.from('bigzap_lotes_pedidos').select('programa, lote, pedido')
+      this.supabase.from('bigzap_lotes_pedidos').select('programa, lote, pedido, pares')
     ]);
 
     const loteMap = new Map<string, ErpRecord>();
     for (const l of lotesRes.data ?? []) loteMap.set(`${l.programa}-${l.lote}`, l);
     const estiloMap = new Map<string, string>();
     for (const e of estilosRes.data ?? []) estiloMap.set(String(e.codigo), String(e.nombre ?? ''));
-    const pedidoMap = new Map<string, string>();
+    const ordersByLot = new Map<string, Map<number, ProductionOrderShare>>();
     for (const p of pedidosRes.data ?? []) {
       const key = `${p.programa}-${p.lote}`;
-      if (!pedidoMap.has(key)) pedidoMap.set(key, String(p.pedido ?? 'S/Pedido'));
+      const orders = ordersByLot.get(key) ?? new Map<number, ProductionOrderShare>();
+      const share = orders.get(p.pedido) ?? { folio: p.pedido, pedido: String(p.pedido), pares: 0 };
+      share.pares += Math.max(0, p.pares ?? 0);
+      orders.set(p.pedido, share);
+      ordersByLot.set(key, orders);
     }
 
     const AREA_MAP: Record<string, string> = { '15': 'INYECCION', '30': 'BANDA', '35': 'BANDA', '39': 'BANDA', '50': 'FACTURACION' };
     const META_MAP: Record<string, number> = { '15': 550, '30': 620, '35': 620, '39': 620, '50': 500 };
 
     // Group avance by fecha+depto+hour+lote.
-    const prodMap = new Map<string, { area: string; fecha: string; hora: string; turno: string; metaHora: number; pares: number; modelo: string; color: string; pedido: string; lote: string }>();
+    const prodMap = new Map<string, { area: string; fecha: string; hora: string; turno: string; metaHora: number; pares: number; modelo: string; color: string; lote: string }>();
     for (const a of avanceRes.data ?? []) {
       const hora = hourInTz(a.escaneado_at, config.PLANT_TZ);
       const lot = loteMap.get(`${a.programa}-${a.lote}`);
       const modelo = lot ? (estiloMap.get(String(lot.estilo)) || String(lot.estilo || 'Varios')) : 'Varios';
       const color = lot ? String(lot.piecol || lot.combina || 'N/D') : 'N/D';
       const lote = `${a.programa}-${a.lote}`;
-      const pedido = pedidoMap.get(lote) || 'S/Pedido';
       const key = `${a.fecha}|${a.depto}|${hora}|${modelo}|${color}|${lote}`;
       const horaStr = String(hora).padStart(2, '0') + ':00';
       const turno = hora >= 7 && hora < 15 ? '1' : hora >= 15 && hora < 23 ? '2' : '3';
@@ -1790,7 +1793,6 @@ class SupabaseErpService implements ErpService {
           pares: Number(lot?.pares ?? 0),
           modelo,
           color,
-          pedido,
           lote
         });
       }
@@ -1798,7 +1800,7 @@ class SupabaseErpService implements ErpService {
     const produccion: HourlyProductionRow[] = Array.from(prodMap.values()).map(p => ({
       id: `${p.lote}_${p.fecha}_${p.hora}_${p.area}`,
       tarjetaViajera: p.lote,
-      pedido: p.pedido,
+      ...productionOrderBreakdown(p.pares, [...(ordersByLot.get(p.lote)?.values() ?? [])]),
       lote: p.lote,
       area: p.area, fecha: p.fecha, hora: p.hora, turno: p.turno,
       metaHora: p.metaHora, produccionReal: p.pares,

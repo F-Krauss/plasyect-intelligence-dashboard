@@ -7,6 +7,7 @@ export interface HourlyProductionRow {
   id?: string;
   tarjetaViajera?: string;
   pedido?: string;
+  pedidos?: { folio: number | null; pedido: string; pares: number }[];
   lote?: string;
   area: string;
   fecha: string;

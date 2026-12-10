@@ -2,6 +2,7 @@ import { Fragment, useEffect, useId, useRef, useState, type CSSProperties } from
 import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { OrderPipelineModel } from '../../api/dashboardApi';
 import { getOrderProgressScheduleMetrics, type OrderScheduleSource } from '../../utils/orderPipeline';
+import { todayPlantDate } from '../../utils/calendar';
 import { PaginatedTable } from '../TablePagination';
 import './orderPipelineTable.css';
 
@@ -87,7 +88,7 @@ function OrderSheetGrid({ orders, selectedOrderId, onSelectOrder, exporting }: O
   const lastFixedHeader = useRef<HTMLTableCellElement>(null);
   const [expandedOrders, setExpandedOrders] = useState<Set<string>>(() => new Set());
   const [edges, setEdges] = useState({ left: false, right: false });
-  const today = new Date().toISOString();
+  const today = todayPlantDate();
 
   useEffect(() => {
     const viewport = scroller.current;

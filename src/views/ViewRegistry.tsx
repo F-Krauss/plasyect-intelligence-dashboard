@@ -4618,7 +4618,9 @@ export const ProduccionAreaView: React.FC = () => {
       turno: turnoFromErp(row.turno),
       area,
       tarjetaViajera: row.tarjetaViajera || 'FDB-AGG',
-      pedido: row.pedido || 'S/Pedido',
+      pedido: row.pedidos && row.pedidos.length > 1
+        ? row.pedidos.map(order => `${order.pedido} (${order.pares.toLocaleString('es-MX')} pares)`).join(' · ')
+        : row.pedido || 'S/Pedido',
       lote,
       responsable: row.responsable || 'FDB',
       modeloName: row.modelo,

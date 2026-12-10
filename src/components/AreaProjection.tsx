@@ -86,7 +86,7 @@ function ProjectionScreen({ area, onClose }: { area: Area; onClose: () => void }
     setSaving(true);
     try {
       const value = Number(draft);
-      const body = { inyeccion: daily?.inyeccion ?? 0, banda: daily?.banda ?? 0, version: daily?.version ?? 0,
+      const body = { inyeccion: daily?.inyeccion ?? goals.defaults.inyeccion, banda: daily?.banda ?? goals.defaults.banda, version: daily?.version ?? 0,
         ...(area === 'inyeccion' || area === 'banda' ? { [area]: value } : { areas: { [area]: value } }) };
       const saved = await dashboardApi.saveExecutiveGoal(today, body);
       setGoals(current => current && { ...current, days: [saved] }); setEditing(false); setReload(value => value + 1);
